@@ -1,0 +1,300 @@
+package ru.sirius.biotech
+
+import android.os.Bundle
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+internal val Ink = Color(0xFF122A3A)
+internal val Muted = Color(0xFF758692)
+internal val Teal = Color(0xFF087E78)
+internal val Mint = Color(0xFFDDF3ED)
+internal val Canvas = Color(0xFFF5F7F6)
+internal val Line = Color(0xFFE8EDEC)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { AccountRoot() }
+    }
+}
+
+data class Person(val name: String, val title: String, val org: String, val category: String, val initials: String, val color: Color, val tags: List<String>, val about: String)
+data class Post(val author: String, val initials: String, val org: String, val time: String, val title: String, val body: String, val tags: List<String>, val color: Color)
+
+private val people = listOf(
+    Person("Анна Белова", "Директор по развитию", "БиоФарм Лаб", "Партнёр", "АБ", Color(0xFFDDEEE8), listOf("Инвестиции", "Онкология", "Партнёрство"), "Развиваю портфель инновационных проектов в фармацевтике. Ищу перспективные команды и научные разработки для сотрудничества."),
+    Person("Михаил Соколов", "Основатель", "NeuroStart", "Спикер", "МС", Color(0xFFE8E4F5), listOf("Нейротехнологии", "Стартапы", "Инвестиции"), "Создаю решения на стыке биотехнологий и машинного обучения. Открыт к диалогу с инвесторами и исследовательскими группами."),
+    Person("Екатерина Орлова", "Научный сотрудник", "Университет «Сириус»", "Сотрудник научно-образовательной организации", "ЕО", Color(0xFFF7E8D5), listOf("Генная терапия", "Исследования"), "Изучаю новые подходы к разработке таргетной терапии. Буду рада обмену опытом и научным контактам."),
+    Person("Дмитрий Волков", "Венчурный партнёр", "Вектор Капитал", "Партнёр", "ДВ", Color(0xFFDCE9F5), listOf("Венчурные инвестиции", "Биотех"), "Инвестирую в ранние биотехнологические компании. Интересуют сильные научные команды и масштабируемые решения.")
+)
+
+private val posts = listOf(
+    Post("Мария Кузнецова", "МК", "Институт молекулярной биологии", "24 мин назад", "Как ускорить путь от лаборатории до пациента", "На сессии обсудим, какие модели трансфера технологий помогают научным командам быстрее проверять гипотезы и находить партнёров.", listOf("Наука", "Трансфер технологий"), Color(0xFFE7EEF7)),
+    Post("Команда саммита", "С", "Sirius.Biotech", "1 ч назад", "Программа первого дня уже доступна", "Собрали ключевые дискуссии, питч-сессии и встречи с экспертами в одном расписании. Добавляйте интересные сессии в избранное.", listOf("Новости форума", "Программа"), Mint)
+)
+
+@Composable
+internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEditProfile: () -> Unit, onDeleteAccount: () -> Unit) {
+    var tab by remember { mutableStateOf("Лента") }
+    var selectedPerson by remember { mutableStateOf<Person?>(null) }
+    var profileOpen by remember { mutableStateOf(false) }
+    var chatWith by remember { mutableStateOf<Person?>(null) }
+    var meetingPerson by remember { mutableStateOf<Person?>(null) }
+    var requestSent by remember { mutableStateOf(false) }
+    var search by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf("Все") }
+    var day by remember { mutableIntStateOf(1) }
+    var onlySaved by remember { mutableStateOf(false) }
+    var savedTalks by remember { mutableStateOf(setOf("Терапии будущего: от идеи до клиники")) }
+    var message by remember { mutableStateOf("") }
+    var sentMessagesByChat by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+
+    MaterialTheme(colorScheme = lightColorScheme(primary = Teal, onPrimary = Color.White, background = Canvas, surface = Color.White, onSurface = Ink)) {
+        Scaffold(containerColor = Canvas, bottomBar = {
+            if (!profileOpen && selectedPerson == null && chatWith == null) {
+                NavigationBar(containerColor = Color.White, tonalElevation = 0.dp) {
+                    listOf(Triple("Лента", Icons.Default.DynamicFeed, "Лента"), Triple("Люди", Icons.Default.Groups, "Люди"), Triple("Встречи", Icons.Default.Handshake, "Встречи"), Triple("Программа", Icons.Default.CalendarMonth, "Программа"), Triple("Чаты", Icons.Default.Forum, "Чаты")).forEach { (label, icon, screen) ->
+                        NavigationBarItem(selected = tab == screen, onClick = { tab = screen }, icon = { Icon(icon, null) }, label = { Text(label, fontSize = 10.sp) }, colors = NavigationBarItemDefaults.colors(selectedIconColor = Teal, selectedTextColor = Teal, indicatorColor = Mint))
+                    }
+                }
+            }
+        }) { padding ->
+            when {
+                profileOpen -> ProfileScreen(account = account, onBack = { profileOpen = false }, onLogout = onLogout, onEditProfile = onEditProfile, onDeleteAccount = onDeleteAccount)
+                chatWith != null -> ChatScreen(person = chatWith!!, messages = sentMessagesByChat[chatWith!!.name].orEmpty(), message = message, onMessage = { message = it }, onSend = { if (message.isNotBlank()) { sentMessagesByChat = sentMessagesByChat + (chatWith!!.name to (sentMessagesByChat[chatWith!!.name].orEmpty() + message)); message = "" } }, onBack = { chatWith = null })
+                selectedPerson != null -> PersonScreen(person = selectedPerson!!, onBack = { selectedPerson = null }, onMeet = { meetingPerson = selectedPerson }, onChat = { chatWith = selectedPerson })
+                else -> Column(Modifier.fillMaxSize().padding(padding)) {
+            TopBar(initials = account.fullName.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString("").ifBlank { "У" }, avatarBytes = account.avatarBytes, onProfile = { profileOpen = true }, onNotifications = { tab = "Уведомления" })
+                    when (tab) {
+                        "Лента" -> FeedScreen(onPeople = { tab = "Люди" })
+                        "Люди" -> PeopleScreen(search, { search = it }, filter, { filter = it }, onPerson = { selectedPerson = it })
+                        "Встречи" -> MeetingsScreen(onPeople = { tab = "Люди" })
+                        "Программа" -> ProgramScreen(day, { day = it }, onlySaved, { onlySaved = it }, savedTalks, { title -> savedTalks = if (title in savedTalks) savedTalks - title else savedTalks + title })
+                        "Чаты" -> ChatsScreen(messagesByChat = sentMessagesByChat, onOpen = { chatWith = it })
+                        else -> NotificationsScreen(onBack = { tab = "Лента" })
+                    }
+                }
+            }
+        }
+        if (meetingPerson != null) {
+            MeetingDialog(person = meetingPerson!!, sent = requestSent, onDismiss = { meetingPerson = null; requestSent = false }, onSend = { requestSent = true })
+        }
+    }
+}
+
+@Composable private fun TopBar(initials: String, avatarBytes: ByteArray?, onProfile: () -> Unit, onNotifications: () -> Unit) {
+    Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) { Text("SIRIUS", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Teal, letterSpacing = 2.sp); Text("BIOTECH", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = Ink, letterSpacing = 1.sp) }
+        IconButton(onClick = onNotifications) { BadgedBox(badge = { Badge { Text("2") } }) { Icon(Icons.Default.NotificationsNone, "Уведомления", tint = Ink) } }
+        UserAvatar(avatarBytes, initials, 38, Modifier.clickable(onClick = onProfile))
+    }
+}
+
+@Composable private fun ScreenTitle(title: String, subtitle: String? = null, trailing: (@Composable () -> Unit)? = null) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 15.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) { Text(title, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Ink); if (subtitle != null) Text(subtitle, color = Muted, fontSize = 13.sp, modifier = Modifier.padding(top = 3.dp)) }
+        trailing?.invoke()
+    }
+}
+
+@Composable private fun FeedScreen(onPeople: () -> Unit) {
+    LazyColumn(contentPadding = PaddingValues(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        item {
+            Column(Modifier.padding(horizontal = 16.dp)) {
+                Card(shape = RoundedCornerShape(25.dp), colors = CardDefaults.cardColors(containerColor = Ink)) {
+                    Column(Modifier.fillMaxWidth().padding(22.dp)) {
+                        Surface(color = Color(0xFF284452), shape = RoundedCornerShape(50)) { Text("17–21 МАЯ 2027 · СОЧИ", color = Color(0xFFB6E6D8), fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) }
+                        Spacer(Modifier.height(18.dp)); Text("Наука встречается\nс возможностями", fontSize = 27.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        Spacer(Modifier.height(8.dp)); Text("Саммит разработчиков лекарственных препаратов", fontSize = 13.sp, color = Color(0xFFC8D5D8))
+                        Spacer(Modifier.height(20.dp)); Button(onClick = onPeople, shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFA9E4D2), contentColor = Ink)) { Text("Найти участников", fontWeight = FontWeight.Bold); Spacer(Modifier.width(6.dp)); Icon(Icons.Default.ArrowForward, null, Modifier.size(17.dp)) }
+                    }
+                }
+            }
+        }
+        item { ScreenTitle("Новости сообщества", "Главное о саммите и биотехнологиях") }
+        items(posts) { post -> PostCard(post) }
+        item { Text("Рекомендации для вас", Modifier.padding(start = 20.dp, top = 4.dp), fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Ink) }
+        item { RecommendationCard(person = people[1], onClick = onPeople) }
+    }
+}
+
+@Composable private fun PostCard(post: Post) {
+    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Column(Modifier.padding(17.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) { Avatar(post.initials, post.color, 40); Spacer(Modifier.width(10.dp)); Column(Modifier.weight(1f)) { Text(post.author, fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 14.sp); Text(post.org, color = Muted, fontSize = 11.sp) }; Text(post.time, color = Muted, fontSize = 10.sp) }
+            Spacer(Modifier.height(14.dp)); Text(post.title, fontWeight = FontWeight.Bold, color = Ink, fontSize = 17.sp); Spacer(Modifier.height(6.dp)); Text(post.body, color = Color(0xFF53636D), fontSize = 13.sp, lineHeight = 19.sp)
+            Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) { post.tags.forEach { Tag(it) } }
+            Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.FavoriteBorder, null, tint = Muted, modifier = Modifier.size(18.dp)); Text("  24", color = Muted, fontSize = 12.sp); Spacer(Modifier.width(20.dp)); Icon(Icons.Default.ModeComment, null, tint = Muted, modifier = Modifier.size(17.dp)); Text("  8 комментариев", color = Muted, fontSize = 12.sp); Spacer(Modifier.weight(1f)); Icon(Icons.Default.BookmarkBorder, null, tint = Muted) }
+        }
+    }
+}
+
+@Composable private fun PeopleScreen(search: String, onSearch: (String) -> Unit, filter: String, onFilter: (String) -> Unit, onPerson: (Person) -> Unit) {
+    Column(Modifier.fillMaxSize()) {
+        ScreenTitle("Участники", "Знакомьтесь и находите партнёров")
+        OutlinedTextField(value = search, onValueChange = onSearch, placeholder = { Text("Имя, организация, интерес…", fontSize = 13.sp) }, leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) }, trailingIcon = { if (search.isNotEmpty()) IconButton(onClick = { onSearch("") }) { Icon(Icons.Default.Close, null) } }, singleLine = true, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Line, focusedBorderColor = Teal, unfocusedContainerColor = Color.White, focusedContainerColor = Color.White))
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 13.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf("Все", "Партнёр", "Спикер", "Учёный", "Студент").forEach { label -> FilterPill(label, filter == label) { onFilter(label) } } }
+        val result = people.filter { p -> (search.isBlank() || listOf(p.name, p.org, p.title, p.category, p.tags.joinToString()).any { it.contains(search, true) }) && (filter == "Все" || p.category.contains(filter, true) || (filter == "Учёный" && p.category.contains("научно", true))) }
+        LazyColumn(contentPadding = PaddingValues(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item { Text("${result.size} участника рядом с вашими интересами", Modifier.padding(horizontal = 20.dp, vertical = 2.dp), color = Muted, fontSize = 12.sp) }
+            items(result) { PersonCard(it, onClick = { onPerson(it) }) }
+            if (result.isEmpty()) item { EmptyState("Никого не нашли", "Попробуйте изменить запрос или фильтр.", Icons.Default.SearchOff) }
+        }
+    }
+}
+
+@Composable private fun PersonCard(person: Person, onClick: () -> Unit) {
+    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp).clickable(onClick = onClick), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Column(Modifier.padding(15.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) { Avatar(person.initials, person.color, 48); Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)) { Text(person.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Ink); Text(person.title, color = Muted, fontSize = 12.sp); Text(person.org, color = Teal, fontSize = 12.sp, fontWeight = FontWeight.Medium) }; Icon(Icons.Default.ChevronRight, null, tint = Muted) }
+            Text(person.about, Modifier.padding(top = 12.dp), maxLines = 2, overflow = TextOverflow.Ellipsis, color = Color(0xFF596A73), fontSize = 12.sp, lineHeight = 17.sp)
+            Row(Modifier.padding(top = 11.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) { person.tags.take(3).forEach { Tag(it) } }
+        }
+    }
+}
+
+@Composable private fun RecommendationCard(person: Person, onClick: () -> Unit) {
+    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp).clickable(onClick = onClick), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) { Avatar(person.initials, person.color, 46); Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)) { Text("Может быть полезно", color = Teal, fontSize = 10.sp, fontWeight = FontWeight.Bold); Text(person.name, color = Ink, fontWeight = FontWeight.Bold); Text("Общие интересы: инвестиции, биотех", color = Muted, fontSize = 11.sp) }; Icon(Icons.Default.ArrowForward, null, tint = Teal) }
+    }
+}
+
+@Composable private fun PersonScreen(person: Person, onBack: () -> Unit, onMeet: () -> Unit, onChat: () -> Unit) {
+    Column(Modifier.fillMaxSize().background(Canvas)) {
+        Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Назад", tint = Ink) }; Text("Профиль участника", fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 17.sp) }
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.fillMaxWidth().padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) { Avatar(person.initials, person.color, 82); Spacer(Modifier.height(14.dp)); Text(person.name, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = Ink); Text(person.title, color = Muted, fontSize = 14.sp); Text(person.org, color = Teal, fontSize = 14.sp, fontWeight = FontWeight.SemiBold); Spacer(Modifier.height(12.dp)); Tag(person.category) } }
+            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(18.dp)) { Text("О себе", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Ink); Spacer(Modifier.height(8.dp)); Text(person.about, color = Color(0xFF53636D), fontSize = 14.sp, lineHeight = 21.sp); Spacer(Modifier.height(16.dp)); Text("Интересы", fontWeight = FontWeight.Bold, color = Ink); Row(Modifier.padding(top = 9.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) { person.tags.forEach { Tag(it) } } } }
+            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(18.dp)) { Text("Контакты", fontWeight = FontWeight.Bold, color = Ink); Text("Контактные данные откроются после принятия встречи", Modifier.padding(top = 8.dp), color = Muted, fontSize = 12.sp) } }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) { Button(onClick = onMeet, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) { Icon(Icons.Default.CalendarMonth, null, Modifier.size(17.dp)); Spacer(Modifier.width(6.dp)); Text("Назначить встречу", fontSize = 12.sp) }; OutlinedButton(onClick = onChat, shape = RoundedCornerShape(14.dp)) { Icon(Icons.Default.ChatBubbleOutline, null, Modifier.size(18.dp)) } }
+        }
+    }
+}
+
+@Composable private fun MeetingDialog(person: Person, sent: Boolean, onDismiss: () -> Unit, onSend: () -> Unit) {
+    var topic by remember { mutableStateOf("") }
+    var slot by remember { mutableStateOf("17 мая · 10:00") }
+    var table by remember { mutableStateOf("Стол 04") }
+    AlertDialog(onDismissRequest = onDismiss, shape = RoundedCornerShape(24.dp), title = { Text(if (sent) "Заявка отправлена" else "Запрос на встречу", fontWeight = FontWeight.Bold, color = Ink) }, text = {
+        if (sent) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { Icon(Icons.Default.CheckCircle, null, tint = Teal, modifier = Modifier.size(38.dp)); Text("Заявка для ${person.name} отправлена. Встреча появится в расписании после подтверждения.", color = Muted, fontSize = 14.sp) }
+        else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { Text("${person.name} · 30 минут", color = Muted, fontSize = 13.sp); Text("Свободное время", fontWeight = FontWeight.SemiBold, color = Ink); Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("10:00", "11:30", "14:00").forEachIndexed { i, time -> FilterPill(time, slot.endsWith(time)) { slot = "${17 + i} мая · $time" } } }; Text("Свободный стол", fontWeight = FontWeight.SemiBold, color = Ink); Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("Стол 04", "Стол 12", "Стол 18").forEach { FilterPill(it, table == it) { table = it } } }; OutlinedTextField(topic, { topic = it }, label = { Text("Тема встречи (необязательно)") }, placeholder = { Text("Например, совместный проект") }, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth(), maxLines = 2) }
+    }, confirmButton = { Button(onClick = if (sent) onDismiss else onSend, shape = RoundedCornerShape(12.dp)) { Text(if (sent) "Готово" else "Отправить заявку") } }, dismissButton = { if (!sent) TextButton(onClick = onDismiss) { Text("Отмена") } })
+}
+
+@Composable private fun MeetingsScreen(onPeople: () -> Unit) {
+    var section by remember { mutableStateOf("Входящие") }
+    Column(Modifier.fillMaxSize()) {
+        ScreenTitle("Встречи", "Ваши деловые знакомства")
+        Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf("Входящие", "Исходящие", "Принятые").forEach { FilterPill(it, section == it) { section = it } } }
+        if (section == "Входящие") LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(top = 14.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) { items(listOf(people[0], people[2])) { RequestCard(it, incoming = true) } }
+        else if (section == "Принятые") LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(top = 14.dp)) { item { MeetingConfirmedCard() } }
+        else EmptyState("Пока нет заявок", "Найдите интересных участников и предложите им встречу.", Icons.Default.EventAvailable, onAction = onPeople)
+    }
+}
+
+@Composable private fun RequestCard(person: Person, incoming: Boolean) {
+    var state by remember { mutableStateOf("ожидает ответа") }
+    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(16.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { Avatar(person.initials, person.color, 44); Spacer(Modifier.width(10.dp)); Column(Modifier.weight(1f)) { Text(person.name, fontWeight = FontWeight.Bold, color = Ink); Text("${person.org} · ${person.title}", color = Muted, fontSize = 11.sp) }; Text("● $state", fontSize = 9.sp, color = Teal) }; Row(Modifier.padding(top = 13.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.Schedule, null, tint = Teal, modifier = Modifier.size(17.dp)); Text("  18 мая · 11:30 · Стол 12", fontSize = 12.sp, color = Ink) }; Text("Обсудить возможности сотрудничества", Modifier.padding(top = 8.dp), color = Muted, fontSize = 12.sp); if (incoming && state == "ожидает ответа") Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { Button(onClick = { state = "принята" }, shape = RoundedCornerShape(10.dp), modifier = Modifier.weight(1f)) { Text("Принять") }; OutlinedButton(onClick = { state = "отклонена" }, shape = RoundedCornerShape(10.dp), modifier = Modifier.weight(1f)) { Text("Предложить другое") } } } }
+}
+
+@Composable private fun MeetingConfirmedCard() { Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(17.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { Avatar("МС", people[1].color, 44); Spacer(Modifier.width(10.dp)); Column(Modifier.weight(1f)) { Text(people[1].name, fontWeight = FontWeight.Bold, color = Ink); Text("NeuroStart · Основатель", color = Muted, fontSize = 11.sp) }; Tag("Подтверждена") }; Text("18 мая · 14:00", Modifier.padding(top = 13.dp), fontWeight = FontWeight.SemiBold, color = Teal); Text("Стол 07 · Зона партнёринга", color = Muted, fontSize = 12.sp); Text("Контакты доступны после встречи", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp)) } } }
+
+private data class Talk(val time: String, val title: String, val type: String, val room: String, val speaker: String)
+private val talks = listOf(Talk("09:30", "Открытие саммита Sirius.Biotech", "Пленарная сессия", "Главный зал", "Организационный комитет"), Talk("10:30", "Терапии будущего: от идеи до клиники", "Дискуссия", "Зал «Сириус»", "Анна Белова, Михаил Соколов"), Talk("12:00", "Новые платформы разработки лекарств", "Доклады", "Зал «Альфа»", "Екатерина Орлова"), Talk("14:30", "Инвестиции в биотех: что ищет рынок", "Питч-сессия", "Главный зал", "Дмитрий Волков"))
+
+@Composable private fun ProgramScreen(day: Int, onDay: (Int) -> Unit, onlySaved: Boolean, onSavedOnly: (Boolean) -> Unit, saved: Set<String>, onToggleSaved: (String) -> Unit) {
+    Column(Modifier.fillMaxSize()) {
+        ScreenTitle("Программа", "17–21 мая 2027 · Саммит Sirius.Biotech", trailing = { IconButton(onClick = { onSavedOnly(!onlySaved) }) { Icon(if (onlySaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, "Избранное", tint = Teal) } })
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { (1..5).forEach { d -> FilterPill("${16 + d} мая", day == d) { onDay(d) } } }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) { Text("${16 + day} мая · ${listOf("Понедельник", "Вторник", "Среда", "Четверг", "Пятница")[(day - 1).coerceIn(0, 4)]}", Modifier.weight(1f), fontWeight = FontWeight.Bold, color = Ink); Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.LocationOn, null, tint = Teal, modifier = Modifier.size(16.dp)); Text("Кампус «Сириус»", color = Muted, fontSize = 11.sp) } }
+        LazyColumn(contentPadding = PaddingValues(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            val list = talks.filter { !onlySaved || it.title in saved }
+            items(list) { talk -> TalkCard(talk, talk.title in saved) { onToggleSaved(talk.title) } }
+            if (list.isEmpty()) item { EmptyState("В избранном пока пусто", "Сохраняйте интересные сессии, чтобы собрать своё расписание.", Icons.Default.BookmarkBorder) }
+            item { ForumMapCard() }
+        }
+    }
+}
+
+@Composable private fun TalkCard(talk: Talk, saved: Boolean, onSave: () -> Unit) {
+    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(18.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Row(Modifier.padding(14.dp), verticalAlignment = Alignment.Top) { Column(Modifier.width(54.dp)) { Text(talk.time, fontWeight = FontWeight.Bold, color = Teal, fontSize = 15.sp); Text("30 мин", color = Muted, fontSize = 10.sp) }; Box(Modifier.padding(top = 2.dp).width(3.dp).height(80.dp).clip(CircleShape).background(Color(0xFFB3DFD4))); Column(Modifier.weight(1f).padding(start = 13.dp)) { Tag(talk.type); Text(talk.title, Modifier.padding(top = 7.dp), fontWeight = FontWeight.Bold, color = Ink, fontSize = 14.sp); Text(talk.speaker, Modifier.padding(top = 4.dp), color = Muted, fontSize = 11.sp); Row(Modifier.padding(top = 7.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.Place, null, tint = Muted, modifier = Modifier.size(14.dp)); Text(" ${talk.room}", color = Muted, fontSize = 10.sp) } }; IconButton(onClick = onSave, modifier = Modifier.size(32.dp)) { Icon(if (saved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, null, tint = Teal, modifier = Modifier.size(19.dp)) } } }
+}
+
+@Composable private fun ForumMapCard() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(16.dp)) { Text("Карта форума", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Ink); Text("Нажмите на зону, чтобы узнать подробности", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 3.dp)); Column(Modifier.fillMaxWidth().padding(top = 12.dp).clip(RoundedCornerShape(15.dp)).background(Color(0xFFF0F5F2)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) { Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) { MapZone("Главный зал", Modifier.weight(1f)); MapZone("Зал «Сириус»", Modifier.weight(1f)) }; Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) { MapZone("Партнёринг", Modifier.weight(1f), true); MapZone("Зал «Альфа»", Modifier.weight(1f)) } }; TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://yandex.ru/maps/?text=Федеральная%20территория%20Сириус"))) }, modifier = Modifier.padding(top = 6.dp)) { Icon(Icons.Default.Map, null, tint = Teal, modifier = Modifier.size(17.dp)); Text("  Открыть в Яндекс.Картах") } } }
+}
+@Composable private fun MapZone(name: String, modifier: Modifier = Modifier, highlight: Boolean = false) { var selected by remember { mutableStateOf(false) }; Surface(onClick = { selected = !selected }, modifier = modifier.height(48.dp), shape = RoundedCornerShape(10.dp), color = if (selected || highlight) Mint else Color.White, border = BorderStroke(1.dp, if (selected || highlight) Color(0xFFB9DED3) else Line)) { Box(contentAlignment = Alignment.Center) { Text(name, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = if (selected || highlight) Teal else Ink) } } }
+
+@Composable private fun ChatsScreen(messagesByChat: Map<String, List<String>>, onOpen: (Person) -> Unit) {
+    var search by remember { mutableStateOf("") }
+    var newChatOpen by remember { mutableStateOf(false) }
+    val filtered = people.filter { it.name.contains(search, true) || it.org.contains(search, true) || search.isBlank() }
+    Column(Modifier.fillMaxSize()) { ScreenTitle("Сообщения", "Личные и групповые чаты", trailing = { IconButton(onClick = { newChatOpen = true }) { Icon(Icons.Default.Edit, "Новое сообщение", tint = Teal) } }); OutlinedTextField(value = search, onValueChange = { search = it }, placeholder = { Text("Поиск по имени или тегу") }, leadingIcon = { Icon(Icons.Default.Search, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Line, focusedBorderColor = Teal, unfocusedContainerColor = Color.White)); LazyColumn(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) { items(filtered) { person -> ChatRow(person, messagesByChat[person.name]?.lastOrNull()) { onOpen(person) } } } }
+    if (newChatOpen) AlertDialog(onDismissRequest = { newChatOpen = false }, title = { Text("Новое сообщение") }, text = { Column { Text("Выберите участника", color = Muted, fontSize = 12.sp); filtered.forEach { person -> TextButton(onClick = { newChatOpen = false; onOpen(person) }, modifier = Modifier.fillMaxWidth()) { Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) { Text(person.name, color = Ink); Text("@${person.name.lowercase().replace(" ", "")}", color = Teal, fontSize = 11.sp) } } } } }, confirmButton = { TextButton(onClick = { newChatOpen = false }) { Text("Закрыть") } })
+}
+@Composable private fun ChatRow(person: Person, latestMessage: String?, onClick: () -> Unit) { Row(Modifier.fillMaxWidth().clickable(onClick = onClick).background(Color.White).padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) { Avatar(person.initials, person.color, 48); Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)) { Text(person.name, fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 14.sp); Text(latestMessage ?: "Нет сообщений", color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp)) }; Column(horizontalAlignment = Alignment.End) { Text(if (latestMessage != null) "только что" else "", color = Muted, fontSize = 10.sp); Spacer(Modifier.height(6.dp)); if (latestMessage != null) Surface(color = Mint, shape = CircleShape) { Text("1", color = Teal, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)) } } } }
+
+@Composable private fun ChatScreen(person: Person, messages: List<String>, message: String, onMessage: (String) -> Unit, onSend: () -> Unit, onBack: () -> Unit) {
+    Column(Modifier.fillMaxSize().background(Color(0xFFF2F5F4))) {
+        Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 10.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Назад", tint = Ink) }; Avatar(person.initials, person.color, 38); Column(Modifier.padding(start = 9.dp).weight(1f)) { Text(person.name, fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 14.sp); Text("Участник саммита", color = Muted, fontSize = 10.sp) }; IconButton(onClick = {}) { Icon(Icons.Default.MoreVert, "Ещё", tint = Ink) } }
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("СЕГОДНЯ", Modifier.align(Alignment.CenterHorizontally), color = Muted, fontSize = 10.sp)
+            MessageBubble("Здравствуйте! Буду на сессии в зале «Сириус». Буду рад познакомиться.", false)
+            MessageBubble("Добрый день! Давайте обсудим после выступления.", true)
+            messages.forEach { MessageBubble(it, true) }
+        }
+        Row(Modifier.fillMaxWidth().background(Color.White).padding(10.dp), verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = {}) { Icon(Icons.Default.Add, "Вложение", tint = Teal) }; OutlinedTextField(value = message, onValueChange = onMessage, placeholder = { Text("Сообщение…", fontSize = 13.sp) }, shape = RoundedCornerShape(18.dp), modifier = Modifier.weight(1f), maxLines = 4, colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Line, focusedBorderColor = Teal)); IconButton(onClick = onSend, enabled = message.isNotBlank()) { Icon(Icons.Default.Send, "Отправить", tint = if (message.isNotBlank()) Teal else Muted) } }
+    }
+}
+@Composable private fun MessageBubble(text: String, mine: Boolean) { Column(Modifier.fillMaxWidth(), horizontalAlignment = if (mine) Alignment.End else Alignment.Start) { Surface(color = if (mine) Teal else Color.White, shape = RoundedCornerShape(18.dp), shadowElevation = 1.dp) { Text(text, Modifier.widthIn(max = 285.dp).padding(horizontal = 14.dp, vertical = 10.dp), color = if (mine) Color.White else Ink, fontSize = 13.sp, lineHeight = 19.sp) }; Text("10:42", Modifier.padding(top = 3.dp, start = 4.dp, end = 4.dp), color = Muted, fontSize = 9.sp) } }
+
+@Composable private fun ProfileScreen(account: AccountSession, onBack: () -> Unit, onLogout: () -> Unit, onEditProfile: () -> Unit, onDeleteAccount: () -> Unit) {
+    var visibility by remember { mutableStateOf("После принятия встречи") }
+    var confirmDelete by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize().background(Canvas)) {
+        Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Назад", tint = Ink) }; Text("Мой профиль", fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 17.sp); Spacer(Modifier.weight(1f)); TextButton(onClick = onEditProfile) { Text("Изменить анкету") } }
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Card(shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Row(Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically) { UserAvatar(account.avatarBytes, account.fullName.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString(""), 64); Column(Modifier.padding(start = 14.dp).weight(1f)) { Text(account.fullName, fontWeight = FontWeight.Bold, color = Ink, fontSize = 18.sp); Text(account.positionStatus, color = Muted, fontSize = 13.sp); Text(account.organization, color = Teal, fontSize = 12.sp) } } }
+            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.fillMaxWidth().padding(17.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) { Text("Информация", fontWeight = FontWeight.Bold, color = Ink, fontSize = 16.sp); ProfileField("Категория", account.category); ProfileField("Интересы", account.interests.joinToString(" · ").ifBlank { "Не указаны" }); ProfileField("О себе", account.about.ifBlank { "Не указано" }) } }
+            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(17.dp)) { Text("Кто видит мои контакты", fontWeight = FontWeight.Bold, color = Ink); Spacer(Modifier.height(8.dp)); listOf("Все участники", "После принятия встречи", "Никто").forEach { option -> Row(Modifier.fillMaxWidth().clickable { visibility = option }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) { RadioButton(visibility == option, onClick = { visibility = option }, colors = RadioButtonDefaults.colors(selectedColor = Teal)); Text(option, color = Ink, fontSize = 13.sp) } }; Text("Контактные данные откроются только в выбранном режиме.", color = Muted, fontSize = 11.sp) } }
+            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(17.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { Text("Настройки", fontWeight = FontWeight.Bold, color = Ink); SettingsRow(Icons.Default.NotificationsNone, "Уведомления"); SettingsRow(Icons.Default.Security, "Конфиденциальность"); SettingsRow(Icons.Default.HelpOutline, "Помощь и поддержка"); Text(account.email, color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp)); OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Выйти из аккаунта") }; TextButton(onClick = { confirmDelete = true }, modifier = Modifier.fillMaxWidth()) { Text("Удалить аккаунт", color = Color(0xFFB2473E)) } } }
+        }
+        if (confirmDelete) AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Удалить аккаунт?") },
+            text = { Text("Анкета и учётная запись будут удалены. Это действие нельзя отменить.") },
+            confirmButton = { TextButton(onClick = { confirmDelete = false; onDeleteAccount() }) { Text("Удалить", color = Color(0xFFB2473E)) } },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Отмена") } }
+        )
+    }
+}
+@Composable private fun ProfileField(label: String, value: String) { Column { Text(label.uppercase(), fontSize = 9.sp, color = Muted, fontWeight = FontWeight.Bold, letterSpacing = 1.sp); Text(value, Modifier.padding(top = 3.dp), color = Ink, fontSize = 13.sp) } }
+@Composable private fun SettingsRow(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String) { Row(Modifier.fillMaxWidth().clickable {}.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) { Icon(icon, null, tint = Teal, modifier = Modifier.size(20.dp)); Text(label, Modifier.weight(1f).padding(start = 11.dp), color = Ink, fontSize = 13.sp); Icon(Icons.Default.ChevronRight, null, tint = Muted, modifier = Modifier.size(18.dp)) } }
+
+@Composable private fun NotificationsScreen(onBack: () -> Unit) { Column(Modifier.fillMaxSize()) { ScreenTitle("Уведомления", "Всё важное в одном месте", trailing = { IconButton(onClick = onBack) { Icon(Icons.Default.Close, "Закрыть") } }); listOf("Анна Белова приняла вашу заявку на встречу", "Новая сессия добавлена в программу", "Михаил Соколов написал вам").forEachIndexed { i, text -> Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp), shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Row(Modifier.padding(15.dp), verticalAlignment = Alignment.CenterVertically) { Icon(listOf(Icons.Default.EventAvailable, Icons.Default.Campaign, Icons.Default.ChatBubbleOutline)[i], null, tint = Teal); Column(Modifier.padding(start = 11.dp)) { Text(text, color = Ink, fontSize = 13.sp); Text(listOf("5 минут назад", "Вчера", "Вчера")[i], color = Muted, fontSize = 10.sp, modifier = Modifier.padding(top = 4.dp)) } } } } } }
+
+@Composable private fun EmptyState(title: String, text: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onAction: (() -> Unit)? = null) { Column(Modifier.fillMaxWidth().padding(horizontal = 30.dp).padding(top = 54.dp), horizontalAlignment = Alignment.CenterHorizontally) { Box(Modifier.size(66.dp).clip(CircleShape).background(Mint), Alignment.Center) { Icon(icon, null, tint = Teal, modifier = Modifier.size(30.dp)) }; Text(title, Modifier.padding(top = 15.dp), fontWeight = FontWeight.Bold, color = Ink, fontSize = 17.sp); Text(text, Modifier.padding(top = 6.dp), color = Muted, fontSize = 13.sp, lineHeight = 19.sp); if (onAction != null) Button(onClick = onAction, Modifier.padding(top = 16.dp), shape = RoundedCornerShape(12.dp)) { Text("Найти участников") } } }
+@Composable private fun Avatar(initials: String, color: Color, size: Int) { Box(Modifier.size(size.dp).clip(CircleShape).background(color), contentAlignment = Alignment.Center) { Text(initials, fontSize = (size / 3.3).sp, color = Ink, fontWeight = FontWeight.Bold) } }
+@Composable private fun Tag(text: String) { Surface(color = Color(0xFFF0F4F3), shape = RoundedCornerShape(50)) { Text(text, color = Color(0xFF50656B), fontSize = 9.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp), maxLines = 1) } }
+@Composable private fun FilterPill(label: String, selected: Boolean, onClick: () -> Unit) { Surface(onClick = onClick, shape = RoundedCornerShape(50), color = if (selected) Teal else Color.White, border = if (selected) null else BorderStroke(1.dp, Line)) { Text(label, modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp), color = if (selected) Color.White else Color(0xFF53636D), fontSize = 11.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal) } }
