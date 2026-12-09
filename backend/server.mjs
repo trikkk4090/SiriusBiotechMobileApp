@@ -4,11 +4,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadVenueRouting, makeVenueRoute, VenueRouteError } from './venue-routing.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const dbPath = resolve(process.env.SIRIUS_DB_PATH || `${root}/data/sirius-dev.sqlite`);
 mkdirSync(dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
+const venueRouting = loadVenueRouting();
 db.exec(`
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -21,7 +23,7 @@ CREATE TABLE IF NOT EXISTS profiles (
   user_id TEXT PRIMARY KEY REFERENCES users(id), full_name TEXT NOT NULL DEFAULT '',
   organization TEXT NOT NULL DEFAULT '', position_status TEXT NOT NULL DEFAULT '',
   category TEXT NOT NULL DEFAULT '', interests_json TEXT NOT NULL DEFAULT '[]',
-  about TEXT NOT NULL DEFAULT '', user_tag TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', phone_normalized TEXT NOT NULL DEFAULT '', avatar_data BLOB, avatar_mime_type TEXT, completed INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+  about TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', phone_normalized TEXT NOT NULL DEFAULT '', avatar_data BLOB, avatar_mime_type TEXT, completed INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS email_challenges (
   email TEXT NOT NULL, purpose TEXT NOT NULL, code_hash TEXT NOT NULL,
@@ -47,10 +49,12 @@ CREATE INDEX IF NOT EXISTS idx_users_status ON users(account_status);
 const profileColumns = new Set(db.prepare('PRAGMA table_info(profiles)').all().map(column => column.name));
 if (!profileColumns.has('avatar_data')) db.exec('ALTER TABLE profiles ADD COLUMN avatar_data BLOB');
 if (!profileColumns.has('avatar_mime_type')) db.exec('ALTER TABLE profiles ADD COLUMN avatar_mime_type TEXT');
-if (!profileColumns.has('user_tag')) db.exec("ALTER TABLE profiles ADD COLUMN user_tag TEXT NOT NULL DEFAULT ''");
 if (!profileColumns.has('phone')) db.exec("ALTER TABLE profiles ADD COLUMN phone TEXT NOT NULL DEFAULT ''");
 if (!profileColumns.has('phone_normalized')) db.exec("ALTER TABLE profiles ADD COLUMN phone_normalized TEXT NOT NULL DEFAULT ''");
-db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_user_tag_unique ON profiles(user_tag COLLATE NOCASE) WHERE user_tag <> '';");
+if (profileColumns.has('user_tag')) {
+  db.exec('DROP INDEX IF EXISTS idx_profiles_user_tag_unique');
+  db.exec('ALTER TABLE profiles DROP COLUMN user_tag');
+}
 db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_phone_unique ON profiles(phone_normalized) WHERE phone_normalized <> '';");
 const nowIso = () => new Date().toISOString();
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -58,6 +62,11 @@ const challengePepper = process.env.CHALLENGE_PEPPER || 'local-only-pepper';
 const challengeDigest = value => createHash('sha256').update(challengePepper + ':' + value).digest('hex');
 if (process.env.NODE_ENV === 'production' && !process.env.CHALLENGE_PEPPER) throw new Error('CHALLENGE_PEPPER must be configured in production.');
 const loginAttempts = new Map();
+const remoteContentBaseUrl = String(process.env.SIRIUS_CONTENT_BASE_URL || '').replace(/\/$/, '');
+const remoteContentAdminCode = process.env.SIRIUS_CONTENT_ADMIN_CODE || '';
+const remoteContentCacheTtlMs = Math.max(5_000, Number(process.env.SIRIUS_CONTENT_CACHE_TTL_MS || 30_000));
+let remoteContentCookie = '';
+let remotePostsCache = null;
 function guardLogin(key) { const item = loginAttempts.get(key); if (item?.blockedUntil > Date.now()) fail(429, 'LOGIN_RATE_LIMITED', 'Слишком много попыток входа. Попробуйте позже.'); }
 function recordLoginFailure(key) { const item = loginAttempts.get(key) || { count: 0, blockedUntil: 0 }; item.count += 1; if (item.count >= 5) item.blockedUntil = Date.now() + 15 * 60_000; loginAttempts.set(key, item); }
 function clearLoginFailures(key) { loginAttempts.delete(key); }
@@ -168,11 +177,91 @@ function bundle(user) {
     profile: profile ? {
       fullName: profile.full_name, organization: profile.organization, positionStatus: profile.position_status,
       category: profile.category, interests: JSON.parse(profile.interests_json), about: profile.about,
-      userTag: profile.user_tag, phone: profile.phone,
+      phone: profile.phone,
       avatarBase64: profile.avatar_data ? Buffer.from(profile.avatar_data).toString('base64') : null,
       avatarMimeType: profile.avatar_mime_type || null
     } : null
   };
+}
+
+function cookieHeader(response) {
+  const values = typeof response.headers.getSetCookie === 'function'
+    ? response.headers.getSetCookie()
+    : [response.headers.get('set-cookie')].filter(Boolean);
+  return values.map(value => value.split(';', 1)[0]).filter(Boolean).join('; ');
+}
+
+async function loginToContentPanel() {
+  if (!remoteContentBaseUrl || !remoteContentAdminCode) {
+    fail(503, 'NEWS_SYNC_NOT_CONFIGURED', 'Синхронизация новостей не настроена на сервере.');
+  }
+  let response;
+  try {
+    response = await fetch(`${remoteContentBaseUrl}/admin/login`, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+      headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: remoteContentAdminCode })
+    });
+  } catch {
+    fail(502, 'NEWS_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
+  }
+  if (!response.ok) fail(502, 'NEWS_SOURCE_AUTH_FAILED', 'Не удалось авторизовать сервер в панели организатора.');
+  remoteContentCookie = cookieHeader(response);
+  if (!remoteContentCookie) fail(502, 'NEWS_SOURCE_AUTH_FAILED', 'Панель организатора не выдала серверную сессию.');
+}
+
+function publishedPosts(payload) {
+  if (!Array.isArray(payload)) fail(502, 'NEWS_SOURCE_INVALID', 'Панель организатора вернула новости в неизвестном формате.');
+  return payload.filter(row => row?.label === 'PUBLISHED')
+    .map((row, index) => ({
+      id: String(row.id || `post-${index}`),
+      title: String(row.title || '').trim(),
+      description: String(row.description || '').trim(),
+      date: String(row.date || '').trim(),
+      startTime: String(row.start_time || row.startTime || '').trim(),
+      label: String(row.label || '').trim(),
+      url: webNewsUrl(row.url)
+    }))
+    .filter(row => row.title);
+}
+
+function webNewsUrl(value) {
+  if (typeof value !== 'string') return '';
+  try {
+    const url = new URL(value);
+    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password ? url.href : '';
+  } catch {
+    return '';
+  }
+}
+
+async function fetchRemotePosts(force = false) {
+  if (!force && remotePostsCache && Date.now() - remotePostsCache.fetchedAt < remoteContentCacheTtlMs) return remotePostsCache;
+  if (!remoteContentCookie) await loginToContentPanel();
+  let response;
+  try {
+    const readPosts = () => fetch(`${remoteContentBaseUrl}/admin/api/posts`, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+      headers: { 'Accept': 'application/json', 'Cookie': remoteContentCookie }
+    });
+    response = await readPosts();
+    if (response.status === 401 || response.status === 403) {
+      remoteContentCookie = '';
+      await loginToContentPanel();
+      response = await readPosts();
+    }
+  } catch {
+    fail(502, 'NEWS_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
+  }
+  if (!response.ok) fail(502, 'NEWS_SOURCE_UNAVAILABLE', 'Не удалось загрузить новости из панели организатора.');
+  let payload;
+  try { payload = await response.json(); }
+  catch { fail(502, 'NEWS_SOURCE_INVALID', 'Панель организатора вернула некорректный ответ.'); }
+  remotePostsCache = { posts: publishedPosts(payload), fetchedAt: Date.now(), syncedAt: nowIso() };
+  return remotePostsCache;
 }
 function readProfile(body) {
   const fullName = String(body.fullName || '').trim();
@@ -181,7 +270,6 @@ function readProfile(body) {
   const category = String(body.category || '').trim();
   const interests = Array.isArray(body.interests) ? [...new Set(body.interests.map(x => String(x).trim()).filter(Boolean))].slice(0, 30) : [];
   const about = String(body.about || '').trim().slice(0, 2000);
-  const userTag = String(body.userTag || '').trim();
   const phone = String(body.phone || '').trim().slice(0, 40);
   const phoneNormalized = normalizePhone(phone);
   const avatarSpecified = Object.hasOwn(body, 'avatarBase64');
@@ -198,9 +286,8 @@ function readProfile(body) {
   if (!organization || organization.length > 180) fail(400, 'INVALID_PROFILE', 'Укажите организацию (до 180 символов).');
   if (!positionStatus || positionStatus.length > 120) fail(400, 'INVALID_PROFILE', 'Укажите должность или статус.');
   if (!categories.has(category)) fail(400, 'INVALID_CATEGORY', 'Выберите категорию участника из списка.');
-  if (!/^@[A-Za-z0-9_]{3,32}$/.test(userTag)) fail(400, 'INVALID_USER_TAG', 'Тег должен начинаться с @ и содержать 3–32 латинских символа, цифры или _.');
   if (phone && (phoneNormalized.length < 7 || phoneNormalized.length > 15 || !/^[+0-9().\s-]+$/.test(phone))) fail(400, 'INVALID_PHONE', 'Проверьте формат номера телефона.');
-  return { fullName, organization, positionStatus, category, interests, about, userTag, phone, phoneNormalized, avatarSpecified, avatarData, avatarMimeType };
+  return { fullName, organization, positionStatus, category, interests, about, phone, phoneNormalized, avatarSpecified, avatarData, avatarMimeType };
 }
 const server = createServer(async (req, res) => {
   const origin = process.env.NODE_ENV === 'production' ? (process.env.ADMIN_ORIGIN || 'null') : (req.headers.origin || '*');
@@ -270,6 +357,34 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { message: 'Пароль изменён. Войдите с новым паролем.' });
     }
 
+    if (req.method === 'GET' && path === '/api/v1/participants') {
+      const auth = getAuth(req);
+      const rows = db.prepare(`SELECT u.id,p.full_name,p.organization,p.position_status,p.category,p.interests_json,p.about,p.avatar_data,p.avatar_mime_type
+        FROM users u JOIN profiles p ON p.user_id=u.id
+        WHERE u.account_status='active' AND p.completed=1 AND u.id<>?
+        ORDER BY p.full_name COLLATE NOCASE`).all(auth.id);
+      return send(res, 200, { participants: rows.map(person => ({
+        id: person.id, fullName: person.full_name, organization: person.organization,
+        positionStatus: person.position_status, category: person.category,
+        interests: JSON.parse(person.interests_json), about: person.about,
+        avatarBase64: person.avatar_data ? Buffer.from(person.avatar_data).toString('base64') : null,
+        avatarMimeType: person.avatar_mime_type || null
+      })) });
+    }
+
+    if (req.method === 'GET' && path === '/api/v1/news') {
+      getAuth(req);
+      const result = await fetchRemotePosts(url.searchParams.get('refresh') === '1');
+      return send(res, 200, { posts: result.posts, syncedAt: result.syncedAt });
+    }
+
+    if (req.method === 'POST' && path === '/api/v1/venue/route') {
+      getAuth(req);
+      const body = await readJson(req, 2048);
+      const result = await makeVenueRoute(venueRouting, body);
+      return send(res, 200, result);
+    }
+
     if (path.startsWith('/api/v1/users/me')) {
       const auth = getAuth(req);
       if (req.method === 'GET' && path === '/api/v1/users/me') return send(res, 200, { user: bundle(db.prepare('SELECT * FROM users WHERE id=?').get(auth.id)) });
@@ -278,18 +393,16 @@ const server = createServer(async (req, res) => {
         const existing = db.prepare('SELECT avatar_data,avatar_mime_type FROM profiles WHERE user_id=?').get(auth.id);
         const avatarData = profile.avatarSpecified ? profile.avatarData : existing?.avatar_data ?? null;
         const avatarMimeType = profile.avatarSpecified ? profile.avatarMimeType : existing?.avatar_mime_type ?? null;
-        const duplicateTag = db.prepare('SELECT 1 FROM profiles WHERE user_tag=? COLLATE NOCASE AND user_id<>?').get(profile.userTag, auth.id);
-        if (duplicateTag) fail(409, 'USER_TAG_TAKEN', 'Этот тег уже занят. Выберите другой.');
         if (profile.phoneNormalized) {
           const duplicatePhone = db.prepare('SELECT 1 FROM profiles WHERE phone_normalized=? AND user_id<>?').get(profile.phoneNormalized, auth.id);
           if (duplicatePhone) fail(409, 'PHONE_TAKEN', 'Этот номер уже используется в другом профиле.');
         }
-        db.prepare(`INSERT INTO profiles(user_id,full_name,organization,position_status,category,interests_json,about,user_tag,phone,phone_normalized,avatar_data,avatar_mime_type,completed,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?) ON CONFLICT(user_id) DO UPDATE SET full_name=excluded.full_name,organization=excluded.organization,
+        db.prepare(`INSERT INTO profiles(user_id,full_name,organization,position_status,category,interests_json,about,phone,phone_normalized,avatar_data,avatar_mime_type,completed,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?) ON CONFLICT(user_id) DO UPDATE SET full_name=excluded.full_name,organization=excluded.organization,
           position_status=excluded.position_status,category=excluded.category,interests_json=excluded.interests_json,about=excluded.about,
-          user_tag=excluded.user_tag,phone=excluded.phone,phone_normalized=excluded.phone_normalized,
+          phone=excluded.phone,phone_normalized=excluded.phone_normalized,
           avatar_data=excluded.avatar_data,avatar_mime_type=excluded.avatar_mime_type,completed=1,updated_at=excluded.updated_at`)
-          .run(auth.id, profile.fullName, profile.organization, profile.positionStatus, profile.category, JSON.stringify(profile.interests), profile.about, profile.userTag, profile.phone, profile.phoneNormalized, avatarData, avatarMimeType, now);
+          .run(auth.id, profile.fullName, profile.organization, profile.positionStatus, profile.category, JSON.stringify(profile.interests), profile.about, profile.phone, profile.phoneNormalized, avatarData, avatarMimeType, now);
         db.prepare('UPDATE users SET updated_at=? WHERE id=?').run(now, auth.id);
         return send(res, 200, { user: bundle(db.prepare('SELECT * FROM users WHERE id=?').get(auth.id)) });
       }
@@ -309,9 +422,10 @@ const server = createServer(async (req, res) => {
     }
     fail(404, 'NOT_FOUND', 'Метод не найден.');
   } catch (error) {
-    const status = error instanceof HttpError ? error.status : 500;
-    const code = error instanceof HttpError ? error.code : 'INTERNAL_ERROR';
-    const message = error instanceof HttpError ? error.message : 'Внутренняя ошибка сервера.';
+    const expected = error instanceof HttpError || error instanceof VenueRouteError;
+    const status = expected ? error.status : 500;
+    const code = expected ? error.code : 'INTERNAL_ERROR';
+    const message = expected ? error.message : 'Внутренняя ошибка сервера.';
     if (status === 500) console.error(error);
     return send(res, status, { error: { code, message } });
   }
