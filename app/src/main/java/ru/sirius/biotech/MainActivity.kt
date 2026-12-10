@@ -1,8 +1,6 @@
 package ru.sirius.biotech
 
 import android.os.Bundle
-import android.content.Intent
-import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.*
@@ -23,6 +21,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 internal val Ink = Color(0xFF122A3A)
 internal val Muted = Color(0xFF758692)
@@ -38,8 +44,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-data class Person(val name: String, val title: String, val org: String, val category: String, val initials: String, val color: Color, val tags: List<String>, val about: String)
-data class Post(val author: String, val initials: String, val org: String, val time: String, val title: String, val body: String, val tags: List<String>, val color: Color)
+data class Person(val name: String, val title: String, val org: String, val category: String, val initials: String, val color: Color, val tags: List<String>, val about: String, val avatarBytes: ByteArray? = null)
+data class Post(val author: String, val initials: String, val org: String, val time: String, val title: String, val body: String, val tags: List<String>, val color: Color, val url: String = "")
 
 private val people = listOf(
     Person("Анна Белова", "Директор по развитию", "БиоФарм Лаб", "Партнёр", "АБ", Color(0xFFDDEEE8), listOf("Инвестиции", "Онкология", "Партнёрство"), "Развиваю портфель инновационных проектов в фармацевтике. Ищу перспективные команды и научные разработки для сотрудничества."),
@@ -48,10 +54,34 @@ private val people = listOf(
     Person("Дмитрий Волков", "Венчурный партнёр", "Вектор Капитал", "Партнёр", "ДВ", Color(0xFFDCE9F5), listOf("Венчурные инвестиции", "Биотех"), "Инвестирую в ранние биотехнологические компании. Интересуют сильные научные команды и масштабируемые решения.")
 )
 
-private val posts = listOf(
-    Post("Мария Кузнецова", "МК", "Институт молекулярной биологии", "24 мин назад", "Как ускорить путь от лаборатории до пациента", "На сессии обсудим, какие модели трансфера технологий помогают научным командам быстрее проверять гипотезы и находить партнёров.", listOf("Наука", "Трансфер технологий"), Color(0xFFE7EEF7)),
-    Post("Команда саммита", "С", "Sirius.Biotech", "1 ч назад", "Программа первого дня уже доступна", "Собрали ключевые дискуссии, питч-сессии и встречи с экспертами в одном расписании. Добавляйте интересные сессии в избранное.", listOf("Новости форума", "Программа"), Mint)
-)
+private val SearchSeparators = Regex("[^\\p{L}\\p{N}]+")
+
+internal fun normalizeSearchText(value: String) = value.lowercase().replace('ё', 'е').replace(SearchSeparators, " ").trim()
+
+private fun editDistance(left: String, right: String): Int {
+    if (left.isEmpty()) return right.length
+    var previous = IntArray(right.length + 1) { it }
+    for (i in left.indices) {
+        val current = IntArray(right.length + 1)
+        current[0] = i + 1
+        for (j in right.indices) current[j + 1] = minOf(current[j] + 1, previous[j + 1] + 1, previous[j] + if (left[i] == right[j]) 0 else 1)
+        previous = current
+    }
+    return previous[right.length]
+}
+
+private fun fuzzyTokenMatches(query: String, candidate: String): Boolean {
+    if (candidate.startsWith(query) || candidate.contains(query)) return true
+    if (query.length < 3 || kotlin.math.abs(query.length - candidate.length) > if (query.length >= 7) 2 else 1) return false
+    return editDistance(query, candidate) <= if (query.length >= 7) 2 else 1
+}
+
+private fun matchesCatalogQuery(person: Person, query: String): Boolean {
+    val terms = normalizeSearchText(query).split(' ').filter(String::isNotBlank)
+    if (terms.isEmpty()) return true
+    val searchable = normalizeSearchText(listOf(person.name, person.org, person.title, person.about, person.tags.joinToString(" ")).joinToString(" ")).split(' ')
+    return terms.all { term -> searchable.any { token -> fuzzyTokenMatches(term, token) } }
+}
 
 @Composable
 internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEditProfile: () -> Unit, onDeleteAccount: () -> Unit) {
@@ -62,12 +92,68 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
     var meetingPerson by remember { mutableStateOf<Person?>(null) }
     var requestSent by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf("Все") }
-    var day by remember { mutableIntStateOf(1) }
+    var directoryPeople by remember { mutableStateOf<List<Person>?>(null) }
+    var selectedProgramDate by rememberSaveable(account.id) { mutableStateOf<String?>(null) }
     var onlySaved by remember { mutableStateOf(false) }
-    var savedTalks by remember { mutableStateOf(setOf("Терапии будущего: от идеи до клиники")) }
+    var savedTalks by remember(account.id) { mutableStateOf(emptySet<String>()) }
+    var programSessions by remember(account.token) { mutableStateOf<List<ProgramSession>?>(null) }
+    var programError by remember(account.token) { mutableStateOf<String?>(null) }
+    var programRefreshing by remember(account.token) { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var sentMessagesByChat by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+    var feedPosts by remember(account.token) { mutableStateOf<List<Post>?>(null) }
+    var newsError by remember(account.token) { mutableStateOf<String?>(null) }
+    var newsRefreshing by remember(account.token) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    suspend fun refreshNews(force: Boolean) {
+        if (newsRefreshing) return
+        newsRefreshing = true
+        try {
+            feedPosts = AccountApi.news(account.token, force)
+            newsError = null
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            newsError = (error as? ApiException)?.message ?: "Не удалось обновить новости."
+        } finally {
+            newsRefreshing = false
+        }
+    }
+
+    suspend fun refreshProgram(force: Boolean) {
+        if (programRefreshing) return
+        programRefreshing = true
+        try {
+            programSessions = AccountApi.program(account.token, force)
+            programError = null
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            programError = (error as? ApiException)?.message ?: "Не удалось обновить программу."
+        } finally {
+            programRefreshing = false
+        }
+    }
+
+    LaunchedEffect(account.token) {
+        directoryPeople = runCatching { AccountApi.participants(account.token) }.getOrNull()
+    }
+    LaunchedEffect(account.token) {
+        while (isActive) {
+            refreshNews(force = false)
+            delay(60_000)
+        }
+    }
+    LaunchedEffect(account.token, tab) {
+        if (tab == "Программа") {
+            while (isActive) {
+                refreshProgram(force = false)
+                delay(60_000)
+            }
+        }
+    }
+    val catalogPeople = directoryPeople ?: people
 
     MaterialTheme(colorScheme = lightColorScheme(primary = Teal, onPrimary = Color.White, background = Canvas, surface = Color.White, onSurface = Ink)) {
         Scaffold(containerColor = Canvas, bottomBar = {
@@ -86,10 +172,30 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
                 else -> Column(Modifier.fillMaxSize().padding(padding)) {
             TopBar(initials = account.fullName.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString("").ifBlank { "У" }, avatarBytes = account.avatarBytes, onProfile = { profileOpen = true }, onNotifications = { tab = "Уведомления" })
                     when (tab) {
-                        "Лента" -> FeedScreen(onPeople = { tab = "Люди" })
-                        "Люди" -> PeopleScreen(search, { search = it }, filter, { filter = it }, onPerson = { selectedPerson = it })
-                        "Встречи" -> MeetingsScreen(onPeople = { tab = "Люди" })
-                        "Программа" -> ProgramScreen(day, { day = it }, onlySaved, { onlySaved = it }, savedTalks, { title -> savedTalks = if (title in savedTalks) savedTalks - title else savedTalks + title })
+                        "Лента" -> FeedScreen(
+                            posts = feedPosts.orEmpty(),
+                            loading = feedPosts == null && newsError == null,
+                            error = newsError,
+                            refreshing = newsRefreshing,
+                            onRefresh = { scope.launch { refreshNews(force = true) } },
+                            onPeople = { tab = "Люди" }
+                        )
+                        "Люди" -> PeopleScreen(search, { search = it }, catalogPeople, onPerson = { selectedPerson = it })
+                        "Встречи" -> MeetingsScreen(account.token, onPeople = { tab = "Люди" })
+                        "Программа" -> ProgramScreen(
+                            token = account.token,
+                            sessions = programSessions.orEmpty(),
+                            selectedDate = selectedProgramDate,
+                            onDate = { selectedProgramDate = it.toString() },
+                            onlySaved = onlySaved,
+                            onSavedOnly = { onlySaved = it },
+                            saved = savedTalks,
+                            onToggleSaved = { id -> savedTalks = if (id in savedTalks) savedTalks - id else savedTalks + id },
+                            loading = programSessions == null && programError == null,
+                            error = programError,
+                            refreshing = programRefreshing,
+                            onRefresh = { scope.launch { refreshProgram(force = true) } },
+                        )
                         "Чаты" -> ChatsScreen(messagesByChat = sentMessagesByChat, onOpen = { chatWith = it })
                         else -> NotificationsScreen(onBack = { tab = "Лента" })
                     }
@@ -117,44 +223,78 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
     }
 }
 
-@Composable private fun FeedScreen(onPeople: () -> Unit) {
+@Composable private fun FeedScreen(posts: List<Post>, loading: Boolean, error: String?, refreshing: Boolean, onRefresh: () -> Unit, onPeople: () -> Unit) {
     LazyColumn(contentPadding = PaddingValues(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item {
             Column(Modifier.padding(horizontal = 16.dp)) {
                 Card(shape = RoundedCornerShape(25.dp), colors = CardDefaults.cardColors(containerColor = Ink)) {
                     Column(Modifier.fillMaxWidth().padding(22.dp)) {
-                        Surface(color = Color(0xFF284452), shape = RoundedCornerShape(50)) { Text("17–21 МАЯ 2027 · СОЧИ", color = Color(0xFFB6E6D8), fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) }
-                        Spacer(Modifier.height(18.dp)); Text("Наука встречается\nс возможностями", fontSize = 27.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        Text("Наука встречается\nс возможностями", fontSize = 27.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold, color = Color.White)
                         Spacer(Modifier.height(8.dp)); Text("Саммит разработчиков лекарственных препаратов", fontSize = 13.sp, color = Color(0xFFC8D5D8))
                         Spacer(Modifier.height(20.dp)); Button(onClick = onPeople, shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFA9E4D2), contentColor = Ink)) { Text("Найти участников", fontWeight = FontWeight.Bold); Spacer(Modifier.width(6.dp)); Icon(Icons.Default.ArrowForward, null, Modifier.size(17.dp)) }
                     }
                 }
             }
         }
-        item { ScreenTitle("Новости сообщества", "Главное о саммите и биотехнологиях") }
+        item {
+            ScreenTitle("Новости сообщества", "Главное о саммите и биотехнологиях") {
+                IconButton(onClick = onRefresh, enabled = !refreshing) {
+                    if (refreshing) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    else Icon(Icons.Default.Refresh, "Обновить новости", tint = Teal)
+                }
+            }
+        }
+        if (loading) item { Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Teal) } }
+        if (error != null) item {
+            ContentError(error)
+        }
         items(posts) { post -> PostCard(post) }
+        if (!loading && error == null && posts.isEmpty()) item { EmptyState("Новостей пока нет", "Опубликованные записи из панели появятся здесь автоматически.", Icons.Default.DynamicFeed) }
         item { Text("Рекомендации для вас", Modifier.padding(start = 20.dp, top = 4.dp), fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Ink) }
         item { RecommendationCard(person = people[1], onClick = onPeople) }
     }
 }
 
+@Composable private fun ContentError(message: String) {
+    Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp), color = Color(0xFFFFF3E0), shape = RoundedCornerShape(14.dp)) {
+        Text(message, Modifier.padding(13.dp), color = Color(0xFF8A5315), fontSize = 12.sp)
+    }
+}
+
 @Composable private fun PostCard(post: Post) {
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
         Column(Modifier.padding(17.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) { Avatar(post.initials, post.color, 40); Spacer(Modifier.width(10.dp)); Column(Modifier.weight(1f)) { Text(post.author, fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 14.sp); Text(post.org, color = Muted, fontSize = 11.sp) }; Text(post.time, color = Muted, fontSize = 10.sp) }
-            Spacer(Modifier.height(14.dp)); Text(post.title, fontWeight = FontWeight.Bold, color = Ink, fontSize = 17.sp); Spacer(Modifier.height(6.dp)); Text(post.body, color = Color(0xFF53636D), fontSize = 13.sp, lineHeight = 19.sp)
-            Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) { post.tags.forEach { Tag(it) } }
-            Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.FavoriteBorder, null, tint = Muted, modifier = Modifier.size(18.dp)); Text("  24", color = Muted, fontSize = 12.sp); Spacer(Modifier.width(20.dp)); Icon(Icons.Default.ModeComment, null, tint = Muted, modifier = Modifier.size(17.dp)); Text("  8 комментариев", color = Muted, fontSize = 12.sp); Spacer(Modifier.weight(1f)); Icon(Icons.Default.BookmarkBorder, null, tint = Muted) }
+            Spacer(Modifier.height(14.dp)); Text(post.title, fontWeight = FontWeight.Bold, color = Ink, fontSize = 17.sp)
+            if (post.body.isNotBlank()) Text(post.body, Modifier.padding(top = 6.dp), color = Color(0xFF53636D), fontSize = 13.sp, lineHeight = 19.sp)
+            if (post.tags.isNotEmpty()) Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) { post.tags.forEach { Tag(it) } }
+            if (post.url.isNotBlank()) TextButton(onClick = { runCatching { uriHandler.openUri(post.url) } }, modifier = Modifier.padding(top = 6.dp)) { Text("Подробнее"); Spacer(Modifier.width(5.dp)); Icon(Icons.Default.OpenInNew, null, Modifier.size(16.dp)) }
         }
     }
 }
 
-@Composable private fun PeopleScreen(search: String, onSearch: (String) -> Unit, filter: String, onFilter: (String) -> Unit, onPerson: (Person) -> Unit) {
+@Composable private fun PeopleScreen(search: String, onSearch: (String) -> Unit, sourcePeople: List<Person>, onPerson: (Person) -> Unit) {
+    var selectedCategory by remember { mutableStateOf("Все") }
+    var selectedOrganization by remember { mutableStateOf("Все") }
+    var selectedTag by remember { mutableStateOf("Все") }
+    val categories = listOf("Все") + sourcePeople.map { it.category }.filter(String::isNotBlank).distinct().sorted()
+    val organizations = listOf("Все") + sourcePeople.map { it.org }.filter(String::isNotBlank).distinct().sorted()
+    val tags = listOf("Все") + sourcePeople.flatMap { it.tags }.filter(String::isNotBlank).distinct().sorted()
+    val result = sourcePeople.filter { person ->
+        matchesCatalogQuery(person, search) &&
+            (selectedCategory == "Все" || person.category == selectedCategory) &&
+            (selectedOrganization == "Все" || person.org == selectedOrganization) &&
+            (selectedTag == "Все" || selectedTag in person.tags)
+    }
     Column(Modifier.fillMaxSize()) {
         ScreenTitle("Участники", "Знакомьтесь и находите партнёров")
-        OutlinedTextField(value = search, onValueChange = onSearch, placeholder = { Text("Имя, организация, интерес…", fontSize = 13.sp) }, leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) }, trailingIcon = { if (search.isNotEmpty()) IconButton(onClick = { onSearch("") }) { Icon(Icons.Default.Close, null) } }, singleLine = true, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Line, focusedBorderColor = Teal, unfocusedContainerColor = Color.White, focusedContainerColor = Color.White))
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 13.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf("Все", "Партнёр", "Спикер", "Учёный", "Студент").forEach { label -> FilterPill(label, filter == label) { onFilter(label) } } }
-        val result = people.filter { p -> (search.isBlank() || listOf(p.name, p.org, p.title, p.category, p.tags.joinToString()).any { it.contains(search, true) }) && (filter == "Все" || p.category.contains(filter, true) || (filter == "Учёный" && p.category.contains("научно", true))) }
+        OutlinedTextField(value = search, onValueChange = onSearch, placeholder = { Text("ФИО, организация, должность, интересы…", fontSize = 13.sp) }, leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) }, trailingIcon = { if (search.isNotEmpty()) IconButton(onClick = { onSearch("") }) { Icon(Icons.Default.Close, null) } }, singleLine = true, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Line, focusedBorderColor = Teal, unfocusedContainerColor = Color.White, focusedContainerColor = Color.White))
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 13.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CatalogFilter("Категория", selectedCategory, categories) { selectedCategory = it }
+            CatalogFilter("Организация", selectedOrganization, organizations) { selectedOrganization = it }
+            CatalogFilter("Интерес", selectedTag, tags) { selectedTag = it }
+        }
         LazyColumn(contentPadding = PaddingValues(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item { Text("${result.size} участника рядом с вашими интересами", Modifier.padding(horizontal = 20.dp, vertical = 2.dp), color = Muted, fontSize = 12.sp) }
             items(result) { PersonCard(it, onClick = { onPerson(it) }) }
@@ -163,12 +303,23 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
     }
 }
 
+@Composable private fun CatalogFilter(label: String, selected: String, options: List<String>, onSelected: (String) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        FilterPill(if (selected == "Все") label else "$label: $selected", selected != "Все") { expanded = true }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { option -> DropdownMenuItem(text = { Text(if (option == "Все") "Все $label" else option) }, onClick = { onSelected(option); expanded = false }) }
+        }
+    }
+}
+
 @Composable private fun PersonCard(person: Person, onClick: () -> Unit) {
     Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp).clickable(onClick = onClick), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
         Column(Modifier.padding(15.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) { Avatar(person.initials, person.color, 48); Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)) { Text(person.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Ink); Text(person.title, color = Muted, fontSize = 12.sp); Text(person.org, color = Teal, fontSize = 12.sp, fontWeight = FontWeight.Medium) }; Icon(Icons.Default.ChevronRight, null, tint = Muted) }
-            Text(person.about, Modifier.padding(top = 12.dp), maxLines = 2, overflow = TextOverflow.Ellipsis, color = Color(0xFF596A73), fontSize = 12.sp, lineHeight = 17.sp)
-            Row(Modifier.padding(top = 11.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) { person.tags.take(3).forEach { Tag(it) } }
+            Row(verticalAlignment = Alignment.CenterVertically) { UserAvatar(person.avatarBytes, person.initials, 48); Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)) { Text(person.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Ink); Text(person.title, color = Muted, fontSize = 12.sp); Text(person.org, color = Teal, fontSize = 12.sp, fontWeight = FontWeight.Medium) }; Icon(Icons.Default.ChevronRight, null, tint = Muted) }
+            Text(person.category, Modifier.padding(top = 7.dp), color = Teal, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+            if (person.about.isNotBlank()) Text(person.about, Modifier.padding(top = 8.dp), maxLines = 2, overflow = TextOverflow.Ellipsis, color = Color(0xFF596A73), fontSize = 12.sp, lineHeight = 17.sp)
+            if (person.tags.isNotEmpty()) Row(Modifier.padding(top = 11.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) { person.tags.take(3).forEach { Tag(it) } }
         }
     }
 }
@@ -183,8 +334,8 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
     Column(Modifier.fillMaxSize().background(Canvas)) {
         Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Назад", tint = Ink) }; Text("Профиль участника", fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 17.sp) }
         Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.fillMaxWidth().padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) { Avatar(person.initials, person.color, 82); Spacer(Modifier.height(14.dp)); Text(person.name, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = Ink); Text(person.title, color = Muted, fontSize = 14.sp); Text(person.org, color = Teal, fontSize = 14.sp, fontWeight = FontWeight.SemiBold); Spacer(Modifier.height(12.dp)); Tag(person.category) } }
-            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(18.dp)) { Text("О себе", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Ink); Spacer(Modifier.height(8.dp)); Text(person.about, color = Color(0xFF53636D), fontSize = 14.sp, lineHeight = 21.sp); Spacer(Modifier.height(16.dp)); Text("Интересы", fontWeight = FontWeight.Bold, color = Ink); Row(Modifier.padding(top = 9.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) { person.tags.forEach { Tag(it) } } } }
+            Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.fillMaxWidth().padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) { UserAvatar(person.avatarBytes, person.initials, 82); Spacer(Modifier.height(14.dp)); Text(person.name, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = Ink); Text(person.title, color = Muted, fontSize = 14.sp); Text(person.org, color = Teal, fontSize = 14.sp, fontWeight = FontWeight.SemiBold); Spacer(Modifier.height(12.dp)); Tag(person.category) } }
+            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(18.dp)) { Text("О себе", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Ink); Spacer(Modifier.height(8.dp)); Text(person.about.ifBlank { "Описание не указано" }, color = Color(0xFF53636D), fontSize = 14.sp, lineHeight = 21.sp); if (person.tags.isNotEmpty()) { Spacer(Modifier.height(16.dp)); Text("Интересы", fontWeight = FontWeight.Bold, color = Ink); Row(Modifier.padding(top = 9.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) { person.tags.forEach { Tag(it) } } } } }
             Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(18.dp)) { Text("Контакты", fontWeight = FontWeight.Bold, color = Ink); Text("Контактные данные откроются после принятия встречи", Modifier.padding(top = 8.dp), color = Muted, fontSize = 12.sp) } }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) { Button(onClick = onMeet, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) { Icon(Icons.Default.CalendarMonth, null, Modifier.size(17.dp)); Spacer(Modifier.width(6.dp)); Text("Назначить встречу", fontSize = 12.sp) }; OutlinedButton(onClick = onChat, shape = RoundedCornerShape(14.dp)) { Icon(Icons.Default.ChatBubbleOutline, null, Modifier.size(18.dp)) } }
         }
@@ -201,10 +352,11 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
     }, confirmButton = { Button(onClick = if (sent) onDismiss else onSend, shape = RoundedCornerShape(12.dp)) { Text(if (sent) "Готово" else "Отправить заявку") } }, dismissButton = { if (!sent) TextButton(onClick = onDismiss) { Text("Отмена") } })
 }
 
-@Composable private fun MeetingsScreen(onPeople: () -> Unit) {
+@Composable private fun MeetingsScreen(token: String, onPeople: () -> Unit) {
     var section by remember { mutableStateOf("Входящие") }
     Column(Modifier.fillMaxSize()) {
         ScreenTitle("Встречи", "Ваши деловые знакомства")
+        VenueMapButton(token)
         Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf("Входящие", "Исходящие", "Принятые").forEach { FilterPill(it, section == it) { section = it } } }
         if (section == "Входящие") LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(top = 14.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) { items(listOf(people[0], people[2])) { RequestCard(it, incoming = true) } }
         else if (section == "Принятые") LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(top = 14.dp)) { item { MeetingConfirmedCard() } }
@@ -219,39 +371,116 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
 
 @Composable private fun MeetingConfirmedCard() { Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(17.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { Avatar("МС", people[1].color, 44); Spacer(Modifier.width(10.dp)); Column(Modifier.weight(1f)) { Text(people[1].name, fontWeight = FontWeight.Bold, color = Ink); Text("NeuroStart · Основатель", color = Muted, fontSize = 11.sp) }; Tag("Подтверждена") }; Text("18 мая · 14:00", Modifier.padding(top = 13.dp), fontWeight = FontWeight.SemiBold, color = Teal); Text("Стол 07 · Зона партнёринга", color = Muted, fontSize = 12.sp); Text("Контакты доступны после встречи", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp)) } } }
 
-private data class Talk(val time: String, val title: String, val type: String, val room: String, val speaker: String)
-private val talks = listOf(Talk("09:30", "Открытие саммита Sirius.Biotech", "Пленарная сессия", "Главный зал", "Организационный комитет"), Talk("10:30", "Терапии будущего: от идеи до клиники", "Дискуссия", "Зал «Сириус»", "Анна Белова, Михаил Соколов"), Talk("12:00", "Новые платформы разработки лекарств", "Доклады", "Зал «Альфа»", "Екатерина Орлова"), Talk("14:30", "Инвестиции в биотех: что ищет рынок", "Питч-сессия", "Главный зал", "Дмитрий Волков"))
+private val programDayFormat = DateTimeFormatter.ofPattern("d MMMM", Locale.forLanguageTag("ru"))
+private val programHeadingFormat = DateTimeFormatter.ofPattern("d MMMM yyyy · EEEE", Locale.forLanguageTag("ru"))
 
-@Composable private fun ProgramScreen(day: Int, onDay: (Int) -> Unit, onlySaved: Boolean, onSavedOnly: (Boolean) -> Unit, saved: Set<String>, onToggleSaved: (String) -> Unit) {
+@Composable private fun ProgramScreen(
+    token: String,
+    sessions: List<ProgramSession>,
+    selectedDate: String?,
+    onDate: (LocalDate) -> Unit,
+    onlySaved: Boolean,
+    onSavedOnly: (Boolean) -> Unit,
+    saved: Set<String>,
+    onToggleSaved: (String) -> Unit,
+    loading: Boolean,
+    error: String?,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+) {
+    val byDate = remember(sessions) { sessions.groupBy(ProgramSession::date).toSortedMap() }
+    val activeDate = byDate.keys.firstOrNull { it.toString() == selectedDate } ?: byDate.keys.firstOrNull()
+    val showYear = byDate.keys.map(LocalDate::getYear).distinct().size > 1
+    val list = activeDate?.let(byDate::get).orEmpty().filter { !onlySaved || it.id in saved }
+
     Column(Modifier.fillMaxSize()) {
-        ScreenTitle("Программа", "17–21 мая 2027 · Саммит Sirius.Biotech", trailing = { IconButton(onClick = { onSavedOnly(!onlySaved) }) { Icon(if (onlySaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, "Избранное", tint = Teal) } })
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { (1..5).forEach { d -> FilterPill("${16 + d} мая", day == d) { onDay(d) } } }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) { Text("${16 + day} мая · ${listOf("Понедельник", "Вторник", "Среда", "Четверг", "Пятница")[(day - 1).coerceIn(0, 4)]}", Modifier.weight(1f), fontWeight = FontWeight.Bold, color = Ink); Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.LocationOn, null, tint = Teal, modifier = Modifier.size(16.dp)); Text("Кампус «Сириус»", color = Muted, fontSize = 11.sp) } }
+        ScreenTitle("Программа") {
+            IconButton(onClick = onRefresh, enabled = !refreshing) {
+                if (refreshing) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                else Icon(Icons.Default.Refresh, "Обновить программу", tint = Teal)
+            }
+            IconButton(onClick = { onSavedOnly(!onlySaved) }) {
+                Icon(if (onlySaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, "Избранное", tint = Teal)
+            }
+        }
+        if (activeDate != null) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                byDate.keys.forEach { date ->
+                    val label = date.format(programDayFormat)
+                    FilterPill(if (showYear) "$label ${date.year}" else label, date == activeDate) { onDate(date) }
+                }
+            }
+            Text(
+                activeDate.format(programHeadingFormat),
+                Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+                fontWeight = FontWeight.Bold, color = Ink,
+            )
+        }
         LazyColumn(contentPadding = PaddingValues(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            val list = talks.filter { !onlySaved || it.title in saved }
-            items(list) { talk -> TalkCard(talk, talk.title in saved) { onToggleSaved(talk.title) } }
-            if (list.isEmpty()) item { EmptyState("В избранном пока пусто", "Сохраняйте интересные сессии, чтобы собрать своё расписание.", Icons.Default.BookmarkBorder) }
-            item { ForumMapCard() }
+            if (loading) item {
+                Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = Teal)
+                }
+            }
+            if (error != null) item { ContentError(error) }
+            items(list, key = { it.id }) { session ->
+                ProgramSessionCard(session, session.id in saved) { onToggleSaved(session.id) }
+            }
+            if (!loading && error == null && list.isEmpty()) item {
+                if (onlySaved && activeDate != null) {
+                    EmptyState("В избранном на этот день пока пусто", "Сохраняйте интересные сессии, чтобы собрать своё расписание.", Icons.Default.BookmarkBorder)
+                } else {
+                    EmptyState("Программа пока пуста", "Сессии из панели организатора появятся здесь.", Icons.Default.CalendarMonth)
+                }
+            }
+            item { VenueMapButton(token) }
         }
     }
 }
 
-@Composable private fun TalkCard(talk: Talk, saved: Boolean, onSave: () -> Unit) {
-    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(18.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Row(Modifier.padding(14.dp), verticalAlignment = Alignment.Top) { Column(Modifier.width(54.dp)) { Text(talk.time, fontWeight = FontWeight.Bold, color = Teal, fontSize = 15.sp); Text("30 мин", color = Muted, fontSize = 10.sp) }; Box(Modifier.padding(top = 2.dp).width(3.dp).height(80.dp).clip(CircleShape).background(Color(0xFFB3DFD4))); Column(Modifier.weight(1f).padding(start = 13.dp)) { Tag(talk.type); Text(talk.title, Modifier.padding(top = 7.dp), fontWeight = FontWeight.Bold, color = Ink, fontSize = 14.sp); Text(talk.speaker, Modifier.padding(top = 4.dp), color = Muted, fontSize = 11.sp); Row(Modifier.padding(top = 7.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.Place, null, tint = Muted, modifier = Modifier.size(14.dp)); Text(" ${talk.room}", color = Muted, fontSize = 10.sp) } }; IconButton(onClick = onSave, modifier = Modifier.size(32.dp)) { Icon(if (saved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, null, tint = Teal, modifier = Modifier.size(19.dp)) } } }
+@Composable private fun ProgramSessionCard(session: ProgramSession, saved: Boolean, onSave: () -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    Card(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+    ) {
+        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.Top) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val timeAndRoom = listOf(session.timeRange, session.room).filter(String::isNotBlank).joinToString(" · ")
+                if (timeAndRoom.isNotBlank()) Text(timeAndRoom, fontWeight = FontWeight.SemiBold, color = Teal, fontSize = 13.sp)
+                Text(session.title, fontWeight = FontWeight.Bold, color = Ink, fontSize = 15.sp)
+                if (session.description.isNotBlank()) {
+                    Text(
+                        session.description, color = Muted, fontSize = 12.sp,
+                        maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
+                    )
+                    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Свернуть" else "Подробнее") }
+                } else if (session.speakers.isNotBlank()) {
+                    Text(session.speakers, color = Muted, fontSize = 12.sp)
+                }
+            }
+            IconButton(onClick = onSave) {
+                Icon(
+                    if (saved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                    if (saved) "Убрать из избранного" else "Добавить в избранное",
+                    tint = Teal,
+                )
+            }
+        }
+    }
 }
 
-@Composable private fun ForumMapCard() {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(16.dp)) { Text("Карта форума", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Ink); Text("Нажмите на зону, чтобы узнать подробности", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 3.dp)); Column(Modifier.fillMaxWidth().padding(top = 12.dp).clip(RoundedCornerShape(15.dp)).background(Color(0xFFF0F5F2)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) { Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) { MapZone("Главный зал", Modifier.weight(1f)); MapZone("Зал «Сириус»", Modifier.weight(1f)) }; Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) { MapZone("Партнёринг", Modifier.weight(1f), true); MapZone("Зал «Альфа»", Modifier.weight(1f)) } }; TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://yandex.ru/maps/?text=Федеральная%20территория%20Сириус"))) }, modifier = Modifier.padding(top = 6.dp)) { Icon(Icons.Default.Map, null, tint = Teal, modifier = Modifier.size(17.dp)); Text("  Открыть в Яндекс.Картах") } } }
-}
-@Composable private fun MapZone(name: String, modifier: Modifier = Modifier, highlight: Boolean = false) { var selected by remember { mutableStateOf(false) }; Surface(onClick = { selected = !selected }, modifier = modifier.height(48.dp), shape = RoundedCornerShape(10.dp), color = if (selected || highlight) Mint else Color.White, border = BorderStroke(1.dp, if (selected || highlight) Color(0xFFB9DED3) else Line)) { Box(contentAlignment = Alignment.Center) { Text(name, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = if (selected || highlight) Teal else Ink) } } }
 
 @Composable private fun ChatsScreen(messagesByChat: Map<String, List<String>>, onOpen: (Person) -> Unit) {
     var search by remember { mutableStateOf("") }
     var newChatOpen by remember { mutableStateOf(false) }
-    val filtered = people.filter { it.name.contains(search, true) || it.org.contains(search, true) || search.isBlank() }
-    Column(Modifier.fillMaxSize()) { ScreenTitle("Сообщения", "Личные и групповые чаты", trailing = { IconButton(onClick = { newChatOpen = true }) { Icon(Icons.Default.Edit, "Новое сообщение", tint = Teal) } }); OutlinedTextField(value = search, onValueChange = { search = it }, placeholder = { Text("Поиск по имени или тегу") }, leadingIcon = { Icon(Icons.Default.Search, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Line, focusedBorderColor = Teal, unfocusedContainerColor = Color.White)); LazyColumn(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) { items(filtered) { person -> ChatRow(person, messagesByChat[person.name]?.lastOrNull()) { onOpen(person) } } } }
-    if (newChatOpen) AlertDialog(onDismissRequest = { newChatOpen = false }, title = { Text("Новое сообщение") }, text = { Column { Text("Выберите участника", color = Muted, fontSize = 12.sp); filtered.forEach { person -> TextButton(onClick = { newChatOpen = false; onOpen(person) }, modifier = Modifier.fillMaxWidth()) { Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) { Text(person.name, color = Ink); Text("@${person.name.lowercase().replace(" ", "")}", color = Teal, fontSize = 11.sp) } } } } }, confirmButton = { TextButton(onClick = { newChatOpen = false }) { Text("Закрыть") } })
+    val filtered = people.filter { search.isBlank() || it.name.contains(search, true) || it.org.contains(search, true) }
+    Column(Modifier.fillMaxSize()) { ScreenTitle("Сообщения", "Личные и групповые чаты", trailing = { IconButton(onClick = { newChatOpen = true }) { Icon(Icons.Default.Edit, "Новое сообщение", tint = Teal) } }); OutlinedTextField(value = search, onValueChange = { search = it }, placeholder = { Text("Поиск по имени") }, leadingIcon = { Icon(Icons.Default.Search, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Line, focusedBorderColor = Teal, unfocusedContainerColor = Color.White)); LazyColumn(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) { items(filtered) { person -> ChatRow(person, messagesByChat[person.name]?.lastOrNull()) { onOpen(person) } } } }
+    if (newChatOpen) AlertDialog(onDismissRequest = { newChatOpen = false }, title = { Text("Новое сообщение") }, text = { Column { Text("Выберите участника", color = Muted, fontSize = 12.sp); filtered.forEach { person -> TextButton(onClick = { newChatOpen = false; onOpen(person) }, modifier = Modifier.fillMaxWidth()) { Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) { Text(person.name, color = Ink); Text(person.org, color = Teal, fontSize = 11.sp) } } } } }, confirmButton = { TextButton(onClick = { newChatOpen = false }) { Text("Закрыть") } })
 }
 @Composable private fun ChatRow(person: Person, latestMessage: String?, onClick: () -> Unit) { Row(Modifier.fillMaxWidth().clickable(onClick = onClick).background(Color.White).padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) { Avatar(person.initials, person.color, 48); Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)) { Text(person.name, fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 14.sp); Text(latestMessage ?: "Нет сообщений", color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp)) }; Column(horizontalAlignment = Alignment.End) { Text(if (latestMessage != null) "только что" else "", color = Muted, fontSize = 10.sp); Spacer(Modifier.height(6.dp)); if (latestMessage != null) Surface(color = Mint, shape = CircleShape) { Text("1", color = Teal, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)) } } } }
 

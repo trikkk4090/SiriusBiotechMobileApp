@@ -1,14 +1,16 @@
 import { createServer } from 'node:http';
-import { randomBytes, randomInt, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadVenueRouting, makeVenueRoute, VenueRouteError } from './venue-routing.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const dbPath = resolve(process.env.SIRIUS_DB_PATH || `${root}/data/sirius-dev.sqlite`);
 mkdirSync(dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
+const venueRouting = loadVenueRouting();
 db.exec(`
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -21,7 +23,7 @@ CREATE TABLE IF NOT EXISTS profiles (
   user_id TEXT PRIMARY KEY REFERENCES users(id), full_name TEXT NOT NULL DEFAULT '',
   organization TEXT NOT NULL DEFAULT '', position_status TEXT NOT NULL DEFAULT '',
   category TEXT NOT NULL DEFAULT '', interests_json TEXT NOT NULL DEFAULT '[]',
-  about TEXT NOT NULL DEFAULT '', user_tag TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', phone_normalized TEXT NOT NULL DEFAULT '', avatar_data BLOB, avatar_mime_type TEXT, completed INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+  about TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', phone_normalized TEXT NOT NULL DEFAULT '', avatar_data BLOB, avatar_mime_type TEXT, completed INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS email_challenges (
   email TEXT NOT NULL, purpose TEXT NOT NULL, code_hash TEXT NOT NULL,
@@ -40,6 +42,11 @@ CREATE TABLE IF NOT EXISTS admin_audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id TEXT NOT NULL, action TEXT NOT NULL,
   object_type TEXT NOT NULL, object_id TEXT NOT NULL, created_at TEXT NOT NULL, details_json TEXT NOT NULL DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS local_content (
+  kind TEXT NOT NULL CHECK(kind IN ('posts', 'sessions')),
+  id TEXT NOT NULL, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL,
+  PRIMARY KEY(kind, id)
+);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_users_status ON users(account_status);
 `);
@@ -47,10 +54,12 @@ CREATE INDEX IF NOT EXISTS idx_users_status ON users(account_status);
 const profileColumns = new Set(db.prepare('PRAGMA table_info(profiles)').all().map(column => column.name));
 if (!profileColumns.has('avatar_data')) db.exec('ALTER TABLE profiles ADD COLUMN avatar_data BLOB');
 if (!profileColumns.has('avatar_mime_type')) db.exec('ALTER TABLE profiles ADD COLUMN avatar_mime_type TEXT');
-if (!profileColumns.has('user_tag')) db.exec("ALTER TABLE profiles ADD COLUMN user_tag TEXT NOT NULL DEFAULT ''");
 if (!profileColumns.has('phone')) db.exec("ALTER TABLE profiles ADD COLUMN phone TEXT NOT NULL DEFAULT ''");
 if (!profileColumns.has('phone_normalized')) db.exec("ALTER TABLE profiles ADD COLUMN phone_normalized TEXT NOT NULL DEFAULT ''");
-db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_user_tag_unique ON profiles(user_tag COLLATE NOCASE) WHERE user_tag <> '';");
+if (profileColumns.has('user_tag')) {
+  db.exec('DROP INDEX IF EXISTS idx_profiles_user_tag_unique');
+  db.exec('ALTER TABLE profiles DROP COLUMN user_tag');
+}
 db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_phone_unique ON profiles(phone_normalized) WHERE phone_normalized <> '';");
 const nowIso = () => new Date().toISOString();
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -58,6 +67,14 @@ const challengePepper = process.env.CHALLENGE_PEPPER || 'local-only-pepper';
 const challengeDigest = value => createHash('sha256').update(challengePepper + ':' + value).digest('hex');
 if (process.env.NODE_ENV === 'production' && !process.env.CHALLENGE_PEPPER) throw new Error('CHALLENGE_PEPPER must be configured in production.');
 const loginAttempts = new Map();
+const remoteContentBaseUrl = String(process.env.SIRIUS_CONTENT_BASE_URL || '').replace(/\/$/, '');
+const remoteContentAdminCode = process.env.SIRIUS_CONTENT_ADMIN_CODE || '';
+const localContentToken = process.env.NODE_ENV === 'development' ? process.env.SIRIUS_LOCAL_CONTENT_TOKEN : '';
+const remoteContentCacheTtlMs = Math.max(5_000, Number(process.env.SIRIUS_CONTENT_CACHE_TTL_MS) || 30_000);
+let remoteContentCookie = '';
+let remoteContentLogin;
+const remoteContentCache = new Map();
+const remoteContentRequests = new Map();
 function guardLogin(key) { const item = loginAttempts.get(key); if (item?.blockedUntil > Date.now()) fail(429, 'LOGIN_RATE_LIMITED', 'Слишком много попыток входа. Попробуйте позже.'); }
 function recordLoginFailure(key) { const item = loginAttempts.get(key) || { count: 0, blockedUntil: 0 }; item.count += 1; if (item.count >= 5) item.blockedUntil = Date.now() + 15 * 60_000; loginAttempts.set(key, item); }
 function clearLoginFailures(key) { loginAttempts.delete(key); }
@@ -168,11 +185,213 @@ function bundle(user) {
     profile: profile ? {
       fullName: profile.full_name, organization: profile.organization, positionStatus: profile.position_status,
       category: profile.category, interests: JSON.parse(profile.interests_json), about: profile.about,
-      userTag: profile.user_tag, phone: profile.phone,
+      phone: profile.phone,
       avatarBase64: profile.avatar_data ? Buffer.from(profile.avatar_data).toString('base64') : null,
       avatarMimeType: profile.avatar_mime_type || null
     } : null
   };
+}
+
+function cookieHeader(response) {
+  const values = typeof response.headers.getSetCookie === 'function'
+    ? response.headers.getSetCookie()
+    : [response.headers.get('set-cookie')].filter(Boolean);
+  return values.map(value => value.split(';', 1)[0]).filter(Boolean).join('; ');
+}
+
+async function loginToContentPanel() {
+  if (!remoteContentBaseUrl || !remoteContentAdminCode) {
+    fail(503, 'CONTENT_SYNC_NOT_CONFIGURED', 'На сервере не настроен доступ к панели организатора.');
+  }
+  let response;
+  try {
+    response = await fetch(`${remoteContentBaseUrl}/admin/login`, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+      headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: remoteContentAdminCode })
+    });
+  } catch {
+    fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
+  }
+  if (!response.ok) fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Не удалось авторизовать сервер в панели организатора.');
+  await response.body?.cancel();
+  const cookie = cookieHeader(response);
+  if (!cookie) fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Панель организатора не выдала серверную сессию.');
+  return cookie;
+}
+
+async function getContentCookie(rejectedCookie) {
+  if (remoteContentCookie && remoteContentCookie !== rejectedCookie) return remoteContentCookie;
+  remoteContentLogin ??= loginToContentPanel().finally(() => { remoteContentLogin = undefined; });
+  remoteContentCookie = await remoteContentLogin;
+  return remoteContentCookie;
+}
+
+function publishedPosts(payload) {
+  if (!Array.isArray(payload)) fail(502, 'NEWS_SOURCE_INVALID', 'Панель организатора вернула новости в неизвестном формате.');
+  return payload.filter(row => row?.label === 'PUBLISHED')
+    .map((row, index) => ({
+      id: String(row.id || `post-${index}`),
+      title: String(row.title || '').trim(),
+      description: String(row.description || '').trim(),
+      date: String(row.date || '').trim(),
+      startTime: String(row.start_time || row.startTime || '').trim(),
+      endTime: String(row.end_time || row.endTime || '').trim(),
+      room: String(row.room ?? '').trim(),
+      label: String(row.label || '').trim(),
+      url: webNewsUrl(row.url)
+    }))
+    .filter(row => row.title);
+}
+
+function publishedSessions(payload) {
+  return payload.filter(row => {
+    const status = row?.label || row?.status;
+    return status === 'PUBLISHED' || /^ADAPTED\d{4}$/.test(status);
+  }).map(row => {
+    const speakers = Array.isArray(row.speakers) ? row.speakers : [];
+    return {
+      id: String(row.id ?? '').trim(),
+      title: String(row.title ?? '').trim(),
+      date: String(row.date ?? '').trim(),
+      startTime: String(row.start_time ?? '').trim(),
+      endTime: String(row.end_time ?? '').trim(),
+      room: String(row.room ?? '').trim(),
+      description: String(row.description ?? '').trim(),
+      speakers: [...new Set(speakers.map(speaker => String(speaker?.name ?? '').trim()).filter(Boolean))],
+      speaker: String(row.speaker ?? '').trim(),
+    };
+  }).filter(row => row.id && row.title && /^\d{4}-\d{2}-\d{2}$/.test(row.date));
+}
+
+function listLocalContent(kind) {
+  return db.prepare('SELECT payload_json FROM local_content WHERE kind=? ORDER BY rowid DESC')
+    .all(kind).map(row => JSON.parse(row.payload_json));
+}
+
+async function handleLocalContent(req, res, kind, id) {
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {
+    fail(403, 'ADMIN_LOCAL_ONLY', 'Административный API доступен только локально.');
+  }
+  const token = /^Bearer (.+)$/i.exec(req.headers.authorization || '')?.[1];
+  if (!token || !timingSafeEqual(Buffer.from(digest(token), 'hex'), Buffer.from(digest(localContentToken), 'hex'))) {
+    fail(401, 'ADMIN_AUTH_REQUIRED', 'Нужен локальный административный токен.');
+  }
+
+  const method = req.method;
+  if (method === 'GET' && !id) return send(res, 200, listLocalContent(kind));
+  if (!(id ? ['GET', 'PUT', 'PATCH', 'DELETE'] : ['POST']).includes(method)) {
+    res.setHeader('Allow', id ? 'GET, PUT, PATCH, DELETE' : 'GET, POST');
+    fail(405, 'METHOD_NOT_ALLOWED', 'Метод недоступен для этого маршрута.');
+  }
+
+  let body;
+  if (['POST', 'PUT', 'PATCH'].includes(method)) {
+    body = await readJson(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      fail(400, 'INVALID_CONTENT', 'Ожидается JSON-объект.');
+    }
+    if (Object.hasOwn(body, 'id')) {
+      const validId = typeof body.id === 'string' || Number.isSafeInteger(body.id);
+      if (!validId || !/^[A-Za-z0-9_-]{1,128}$/.test(String(body.id)) || (id && id !== String(body.id))) {
+        fail(400, 'INVALID_CONTENT_ID', 'Недопустимый идентификатор записи.');
+      }
+    }
+  }
+
+  const recordId = id ?? String(body.id ?? randomUUID());
+  const selectRecord = db.prepare('SELECT payload_json FROM local_content WHERE kind=? AND id=?');
+  if (method === 'GET') {
+    const existing = selectRecord.get(kind, recordId);
+    if (!existing) fail(404, 'CONTENT_NOT_FOUND', 'Запись не найдена.');
+    return send(res, 200, JSON.parse(existing.payload_json));
+  }
+
+  let record;
+  const now = nowIso();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const existing = selectRecord.get(kind, recordId);
+    if (method === 'POST' && existing) fail(409, 'CONTENT_EXISTS', 'Запись с таким идентификатором уже существует.');
+    if (method !== 'POST' && !existing) fail(404, 'CONTENT_NOT_FOUND', 'Запись не найдена.');
+    if (method === 'DELETE') {
+      db.prepare('DELETE FROM local_content WHERE kind=? AND id=?').run(kind, recordId);
+    } else {
+      const previous = existing && JSON.parse(existing.payload_json);
+      record = { ...(method === 'PATCH' ? previous : {}), ...body, id: previous?.id ?? body.id ?? recordId };
+      if (typeof record.title !== 'string' || !record.title.trim()) {
+        fail(400, 'INVALID_CONTENT', 'Укажите заголовок записи.');
+      }
+      db.prepare(`INSERT INTO local_content(kind,id,payload_json,updated_at) VALUES(?,?,?,?)
+        ON CONFLICT(kind,id) DO UPDATE SET payload_json=excluded.payload_json,updated_at=excluded.updated_at`)
+        .run(kind, recordId, JSON.stringify(record), now);
+    }
+    db.prepare('INSERT INTO admin_audit_log(actor_id,action,object_type,object_id,created_at) VALUES(?,?,?,?,?)')
+      .run('local-content', method, kind, recordId, now);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  if (method === 'DELETE') return res.writeHead(204, { 'Cache-Control': 'no-store' }).end();
+  if (method === 'POST') res.setHeader('Location', `/admin/api/${kind}/${recordId}`);
+  return send(res, method === 'POST' ? 201 : 200, record);
+}
+
+function webNewsUrl(value) {
+  if (typeof value !== 'string') return '';
+  try {
+    const url = new URL(value);
+    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password ? url.href : '';
+  } catch {
+    return '';
+  }
+}
+
+async function readRemoteContent(kind, cookie) {
+  let response;
+  try {
+    response = await fetch(`${remoteContentBaseUrl}/admin/api/${kind}`, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+      headers: { 'Accept': 'application/json', 'Cookie': cookie }
+    });
+  } catch {
+    fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
+  }
+  return response;
+}
+
+async function loadRemoteContent(kind) {
+  const cookie = await getContentCookie();
+  let response = await readRemoteContent(kind, cookie);
+  if (response.status === 401 || response.status === 403) {
+    await response.body?.cancel();
+    response = await readRemoteContent(kind, await getContentCookie(cookie));
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Не удалось загрузить данные из панели организатора.');
+  }
+  let payload;
+  try { payload = await response.json(); }
+  catch { fail(502, 'CONTENT_SOURCE_INVALID', 'Панель организатора вернула некорректный ответ.'); }
+  if (!Array.isArray(payload)) fail(502, 'CONTENT_SOURCE_INVALID', 'Панель организатора вернула данные в неизвестном формате.');
+  const records = kind === 'posts' ? publishedPosts(payload) : publishedSessions(payload);
+  const result = { [kind]: records, fetchedAt: Date.now(), syncedAt: nowIso() };
+  remoteContentCache.set(kind, result);
+  return result;
+}
+
+function fetchRemoteContent(kind, force) {
+  const cached = remoteContentCache.get(kind);
+  if (!force && cached && Date.now() - cached.fetchedAt < remoteContentCacheTtlMs) return cached;
+  if (!remoteContentRequests.has(kind)) {
+    remoteContentRequests.set(kind, loadRemoteContent(kind).finally(() => remoteContentRequests.delete(kind)));
+  }
+  return remoteContentRequests.get(kind);
 }
 function readProfile(body) {
   const fullName = String(body.fullName || '').trim();
@@ -181,7 +400,6 @@ function readProfile(body) {
   const category = String(body.category || '').trim();
   const interests = Array.isArray(body.interests) ? [...new Set(body.interests.map(x => String(x).trim()).filter(Boolean))].slice(0, 30) : [];
   const about = String(body.about || '').trim().slice(0, 2000);
-  const userTag = String(body.userTag || '').trim();
   const phone = String(body.phone || '').trim().slice(0, 40);
   const phoneNormalized = normalizePhone(phone);
   const avatarSpecified = Object.hasOwn(body, 'avatarBase64');
@@ -198,9 +416,8 @@ function readProfile(body) {
   if (!organization || organization.length > 180) fail(400, 'INVALID_PROFILE', 'Укажите организацию (до 180 символов).');
   if (!positionStatus || positionStatus.length > 120) fail(400, 'INVALID_PROFILE', 'Укажите должность или статус.');
   if (!categories.has(category)) fail(400, 'INVALID_CATEGORY', 'Выберите категорию участника из списка.');
-  if (!/^@[A-Za-z0-9_]{3,32}$/.test(userTag)) fail(400, 'INVALID_USER_TAG', 'Тег должен начинаться с @ и содержать 3–32 латинских символа, цифры или _.');
   if (phone && (phoneNormalized.length < 7 || phoneNormalized.length > 15 || !/^[+0-9().\s-]+$/.test(phone))) fail(400, 'INVALID_PHONE', 'Проверьте формат номера телефона.');
-  return { fullName, organization, positionStatus, category, interests, about, userTag, phone, phoneNormalized, avatarSpecified, avatarData, avatarMimeType };
+  return { fullName, organization, positionStatus, category, interests, about, phone, phoneNormalized, avatarSpecified, avatarData, avatarMimeType };
 }
 const server = createServer(async (req, res) => {
   const origin = process.env.NODE_ENV === 'production' ? (process.env.ADMIN_ORIGIN || 'null') : (req.headers.origin || '*');
@@ -213,6 +430,11 @@ const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname.replace(/\/$/, '');
     if (req.method === 'GET' && path === '/health') return send(res, 200, { ok: true, service: 'sirius-api', database: 'sqlite', time: nowIso() });
+
+    const localContentRoute = /^\/admin\/api\/(posts|sessions)(?:\/([A-Za-z0-9_-]{1,128}))?$/.exec(path);
+    if (localContentToken && localContentRoute) {
+      return await handleLocalContent(req, res, localContentRoute[1], localContentRoute[2]);
+    }
 
     if (req.method === 'POST' && path === '/api/v1/auth/register') {
       const body = await readJson(req); const email = normalizeEmail(body.email); const password = String(body.password || '');
@@ -270,6 +492,39 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { message: 'Пароль изменён. Войдите с новым паролем.' });
     }
 
+    if (req.method === 'GET' && path === '/api/v1/participants') {
+      const auth = getAuth(req);
+      const rows = db.prepare(`SELECT u.id,p.full_name,p.organization,p.position_status,p.category,p.interests_json,p.about,p.avatar_data,p.avatar_mime_type
+        FROM users u JOIN profiles p ON p.user_id=u.id
+        WHERE u.account_status='active' AND p.completed=1 AND u.id<>?
+        ORDER BY p.full_name COLLATE NOCASE`).all(auth.id);
+      return send(res, 200, { participants: rows.map(person => ({
+        id: person.id, fullName: person.full_name, organization: person.organization,
+        positionStatus: person.position_status, category: person.category,
+        interests: JSON.parse(person.interests_json), about: person.about,
+        avatarBase64: person.avatar_data ? Buffer.from(person.avatar_data).toString('base64') : null,
+        avatarMimeType: person.avatar_mime_type || null
+      })) });
+    }
+
+    if (req.method === 'GET' && ['/api/v1/news', '/api/v1/program'].includes(path)) {
+      getAuth(req);
+      const kind = path === '/api/v1/news' ? 'posts' : 'sessions';
+      if (!remoteContentAdminCode && localContentToken) {
+        const local = listLocalContent(kind);
+        return send(res, 200, kind === 'posts' ? { posts: publishedPosts(local), syncedAt: nowIso() } : { sessions: local });
+      }
+      const result = await fetchRemoteContent(kind, url.searchParams.get('refresh') === '1');
+      return send(res, 200, { [kind]: result[kind], syncedAt: result.syncedAt });
+    }
+
+    if (req.method === 'POST' && path === '/api/v1/venue/route') {
+      getAuth(req);
+      const body = await readJson(req, 2048);
+      const result = await makeVenueRoute(venueRouting, body);
+      return send(res, 200, result);
+    }
+
     if (path.startsWith('/api/v1/users/me')) {
       const auth = getAuth(req);
       if (req.method === 'GET' && path === '/api/v1/users/me') return send(res, 200, { user: bundle(db.prepare('SELECT * FROM users WHERE id=?').get(auth.id)) });
@@ -278,18 +533,16 @@ const server = createServer(async (req, res) => {
         const existing = db.prepare('SELECT avatar_data,avatar_mime_type FROM profiles WHERE user_id=?').get(auth.id);
         const avatarData = profile.avatarSpecified ? profile.avatarData : existing?.avatar_data ?? null;
         const avatarMimeType = profile.avatarSpecified ? profile.avatarMimeType : existing?.avatar_mime_type ?? null;
-        const duplicateTag = db.prepare('SELECT 1 FROM profiles WHERE user_tag=? COLLATE NOCASE AND user_id<>?').get(profile.userTag, auth.id);
-        if (duplicateTag) fail(409, 'USER_TAG_TAKEN', 'Этот тег уже занят. Выберите другой.');
         if (profile.phoneNormalized) {
           const duplicatePhone = db.prepare('SELECT 1 FROM profiles WHERE phone_normalized=? AND user_id<>?').get(profile.phoneNormalized, auth.id);
           if (duplicatePhone) fail(409, 'PHONE_TAKEN', 'Этот номер уже используется в другом профиле.');
         }
-        db.prepare(`INSERT INTO profiles(user_id,full_name,organization,position_status,category,interests_json,about,user_tag,phone,phone_normalized,avatar_data,avatar_mime_type,completed,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?) ON CONFLICT(user_id) DO UPDATE SET full_name=excluded.full_name,organization=excluded.organization,
+        db.prepare(`INSERT INTO profiles(user_id,full_name,organization,position_status,category,interests_json,about,phone,phone_normalized,avatar_data,avatar_mime_type,completed,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?) ON CONFLICT(user_id) DO UPDATE SET full_name=excluded.full_name,organization=excluded.organization,
           position_status=excluded.position_status,category=excluded.category,interests_json=excluded.interests_json,about=excluded.about,
-          user_tag=excluded.user_tag,phone=excluded.phone,phone_normalized=excluded.phone_normalized,
+          phone=excluded.phone,phone_normalized=excluded.phone_normalized,
           avatar_data=excluded.avatar_data,avatar_mime_type=excluded.avatar_mime_type,completed=1,updated_at=excluded.updated_at`)
-          .run(auth.id, profile.fullName, profile.organization, profile.positionStatus, profile.category, JSON.stringify(profile.interests), profile.about, profile.userTag, profile.phone, profile.phoneNormalized, avatarData, avatarMimeType, now);
+          .run(auth.id, profile.fullName, profile.organization, profile.positionStatus, profile.category, JSON.stringify(profile.interests), profile.about, profile.phone, profile.phoneNormalized, avatarData, avatarMimeType, now);
         db.prepare('UPDATE users SET updated_at=? WHERE id=?').run(now, auth.id);
         return send(res, 200, { user: bundle(db.prepare('SELECT * FROM users WHERE id=?').get(auth.id)) });
       }
@@ -309,9 +562,10 @@ const server = createServer(async (req, res) => {
     }
     fail(404, 'NOT_FOUND', 'Метод не найден.');
   } catch (error) {
-    const status = error instanceof HttpError ? error.status : 500;
-    const code = error instanceof HttpError ? error.code : 'INTERNAL_ERROR';
-    const message = error instanceof HttpError ? error.message : 'Внутренняя ошибка сервера.';
+    const expected = error instanceof HttpError || error instanceof VenueRouteError;
+    const status = expected ? error.status : 500;
+    const code = expected ? error.code : 'INTERNAL_ERROR';
+    const message = expected ? error.message : 'Внутренняя ошибка сервера.';
     if (status === 500) console.error(error);
     return send(res, status, { error: { code, message } });
   }

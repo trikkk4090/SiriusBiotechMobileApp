@@ -52,6 +52,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.io.ByteArrayOutputStream
 import java.security.KeyStore
+import java.time.LocalDate
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -74,13 +75,24 @@ data class AccountSession(
     val category: String = "",
     val interests: List<String> = emptyList(),
     val about: String = "",
-    val userTag: String = "",
     val phone: String = "",
     val profileComplete: Boolean = false,
     val avatarBytes: ByteArray? = null
 )
-private data class CodeResponse(val message: String, val debugCode: String?)
-private class ApiException(val status: Int, message: String) : Exception(message)
+internal data class CodeResponse(val message: String, val debugCode: String?)
+internal class ApiException(val status: Int, message: String) : Exception(message)
+internal data class ProgramSession(
+    val id: String,
+    val date: LocalDate,
+    val title: String,
+    val startTime: String,
+    val endTime: String,
+    val room: String,
+    val description: String,
+    val speakers: String,
+) {
+    val timeRange: String get() = listOf(startTime, endTime).filter(String::isNotBlank).joinToString("–")
+}
 
 private object SessionStore {
     private val lock = Any()
@@ -111,14 +123,17 @@ private object SessionStore {
     fun clear(context: Context) { context.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE).edit().clear().apply() }
 }
 
-private object AccountApi {
+internal object AccountApi {
     private val baseUrl get() = BuildConfig.API_BASE_URL.trimEnd('/') + "/"
 
-    private suspend fun request(path: String, method: String = "GET", body: JSONObject? = null, token: String? = null): JSONObject = withContext(Dispatchers.IO) {
+    private suspend fun request(
+        path: String, method: String = "GET", body: JSONObject? = null, token: String? = null,
+        responseTimeout: Int = 8_000,
+    ): JSONObject = withContext(Dispatchers.IO) {
         val connection = (URL(baseUrl + path.trimStart('/')).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 8_000
-            readTimeout = 8_000
+            readTimeout = responseTimeout
             setRequestProperty("Accept", "application/json")
             if (token != null) setRequestProperty("Authorization", "Bearer $token")
             if (body != null) { doOutput = true; setRequestProperty("Content-Type", "application/json; charset=utf-8") }
@@ -147,11 +162,19 @@ private object AccountApi {
             positionStatus = profile?.optString("positionStatus").orEmpty(), category = profile?.optString("category").orEmpty(),
             interests = profile?.optJSONArray("interests")?.let { array -> (0 until array.length()).map { array.optString(it) } }.orEmpty(),
             about = profile?.optString("about").orEmpty(), profileComplete = user.optBoolean("profileComplete"),
-            userTag = profile?.optString("userTag").orEmpty(), phone = profile?.optString("phone").orEmpty(),
+            phone = profile?.optString("phone").orEmpty(),
             avatarBytes = profile?.takeUnless { it.isNull("avatarBase64") }?.optString("avatarBase64")
                 ?.takeIf(String::isNotBlank)?.let { Base64.decode(it, Base64.DEFAULT) }
         )
     }
+
+    suspend fun venueRoute(token: String, route: VenueRouteRequest): VenueRoute = VenueRoute.fromJson(
+        request(
+            "api/v1/venue/route", "POST",
+            JSONObject().put("from", route.from.toJson()).put("to", route.to.toJson()),
+            token,
+        )
+    )
     suspend fun restore(context: Context): AccountSession? {
         val token = SessionStore.read(context) ?: return null
         return try { sessionFrom(request("api/v1/users/me", token = token).put("token", token)) }
@@ -174,9 +197,64 @@ private object AccountApi {
     suspend fun confirmReset(email: String, code: String, newPassword: String) {
         request("api/v1/auth/reset/confirm", "POST", JSONObject().put("email", email).put("code", code).put("newPassword", newPassword))
     }
-    suspend fun saveProfile(account: AccountSession, fullName: String, organization: String, position: String, category: String, interests: List<String>, about: String, userTag: String, phone: String, avatarBytes: ByteArray?): AccountSession {
+    suspend fun participants(token: String): List<Person> {
+        val rows = request("api/v1/participants", token = token).optJSONArray("participants") ?: return emptyList()
+        val colors = listOf(Color(0xFFDDEEE8), Color(0xFFE8E4F5), Color(0xFFF7E8D5), Color(0xFFDCE9F5))
+        return (0 until rows.length()).mapNotNull { index ->
+            val row = rows.optJSONObject(index) ?: return@mapNotNull null
+            val name = row.optString("fullName").trim()
+            if (name.isBlank()) return@mapNotNull null
+            val interests = row.optJSONArray("interests")?.let { array -> (0 until array.length()).map { array.optString(it) }.filter(String::isNotBlank) }.orEmpty()
+            val avatar = row.optString("avatarBase64").takeIf(String::isNotBlank)?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
+            val initials = name.split(Regex("\\s+")).mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString("")
+            Person(name, row.optString("positionStatus"), row.optString("organization"), row.optString("category"), initials,
+                colors[index % colors.size], interests, row.optString("about"), avatar)
+        }
+    }
+    suspend fun news(token: String, forceRefresh: Boolean = false): List<Post> {
+        val suffix = if (forceRefresh) "?refresh=1" else ""
+        val rows = request("api/v1/news$suffix", token = token, responseTimeout = 22_000).getJSONArray("posts")
+        return (0 until rows.length()).mapNotNull { index ->
+            val row = rows.optJSONObject(index) ?: return@mapNotNull null
+            val title = row.optString("title").trim()
+            if (title.isBlank()) return@mapNotNull null
+            val time = listOf(row.optString("startTime"), row.optString("endTime")).filter(String::isNotBlank).joinToString("–")
+            val dateTime = listOf(row.optString("date"), time).filter(String::isNotBlank).joinToString(" · ")
+            Post(
+                author = "Команда саммита", initials = "С", org = "Sirius.Biotech",
+                time = dateTime.ifBlank { "Новость" }, title = title, body = row.optString("description"),
+                tags = row.optString("room").trim().takeIf(String::isNotBlank)?.let { listOf("Зал $it") }.orEmpty(),
+                color = if (index % 2 == 0) Mint else Color(0xFFE7EEF7), url = row.optString("url")
+            )
+        }
+    }
+
+    suspend fun program(token: String, forceRefresh: Boolean = false): List<ProgramSession> {
+        val suffix = if (forceRefresh) "?refresh=1" else ""
+        val rows = request("api/v1/program$suffix", token = token, responseTimeout = 22_000).getJSONArray("sessions")
+        return (0 until rows.length()).mapNotNull { index ->
+            val row = rows.optJSONObject(index) ?: return@mapNotNull null
+            val date = runCatching { LocalDate.parse(row.optString("date")) }.getOrNull() ?: return@mapNotNull null
+            val title = row.optString("title").trim()
+            val id = row.optString("id").trim()
+            if (title.isBlank() || id.isBlank()) return@mapNotNull null
+            val speakers = row.optJSONArray("speakers")?.let { array ->
+                (0 until array.length()).mapNotNull { i -> (array.opt(i) as? String)?.takeIf(String::isNotBlank) }
+            }.orEmpty()
+            ProgramSession(
+                id = id, date = date, title = title,
+                startTime = row.optString("startTime", row.optString("start_time")),
+                endTime = row.optString("endTime", row.optString("end_time")),
+                room = row.optString("room"), description = row.optString("description"),
+                speakers = speakers.joinToString(", ").ifBlank { row.optString("speaker") },
+            )
+        }.distinctBy(ProgramSession::id).sortedWith(
+            compareBy<ProgramSession> { it.date }.thenBy { it.startTime.ifBlank { "99:99" } }.thenBy { it.title }
+        )
+    }
+    suspend fun saveProfile(account: AccountSession, fullName: String, organization: String, position: String, category: String, interests: List<String>, about: String, phone: String, avatarBytes: ByteArray?): AccountSession {
         val body = JSONObject().put("fullName", fullName).put("organization", organization).put("positionStatus", position)
-            .put("category", category).put("interests", JSONArray(interests)).put("about", about).put("userTag", userTag).put("phone", phone)
+            .put("category", category).put("interests", JSONArray(interests)).put("about", about).put("phone", phone)
             .put("avatarBase64", avatarBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: JSONObject.NULL)
             .put("avatarMimeType", "image/jpeg")
         return sessionFrom(request("api/v1/users/me/profile", "PUT", body, account.token).put("token", account.token))
@@ -338,7 +416,6 @@ fun AccountRoot() {
     var category by remember(account.id) { mutableStateOf(account.category.ifBlank { accountCategories.first() }) }
     var interests by remember(account.id) { mutableStateOf(account.interests.joinToString(", ")) }
     var about by remember(account.id) { mutableStateOf(account.about) }
-    var userTag by remember(account.id) { mutableStateOf(account.userTag) }
     var phone by remember(account.id) { mutableStateOf(account.phone) }
     var avatarBytes by remember(account.id) { mutableStateOf(account.avatarBytes) }
     var expanded by remember { mutableStateOf(false) }
@@ -365,7 +442,6 @@ fun AccountRoot() {
         OutlinedTextField(value = fullName, onValueChange = { fullName = it }, modifier = Modifier.fillMaxWidth(), label = { Text("ФИО *") }, singleLine = true, shape = RoundedCornerShape(13.dp))
         Spacer(Modifier.height(9.dp)); OutlinedTextField(value = organization, onValueChange = { organization = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Организация *") }, singleLine = true, shape = RoundedCornerShape(13.dp))
         Spacer(Modifier.height(9.dp)); OutlinedTextField(value = position, onValueChange = { position = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Должность или статус *") }, singleLine = true, shape = RoundedCornerShape(13.dp))
-        Spacer(Modifier.height(9.dp)); OutlinedTextField(value = userTag, onValueChange = { userTag = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Тег пользователя *") }, placeholder = { Text("Например, @Trik9040") }, singleLine = true, shape = RoundedCornerShape(13.dp))
         Spacer(Modifier.height(9.dp)); OutlinedTextField(value = phone, onValueChange = { phone = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Номер телефона (необязательно)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone), singleLine = true, shape = RoundedCornerShape(13.dp))
         Spacer(Modifier.height(9.dp)); ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
             OutlinedTextField(value = category, onValueChange = {}, modifier = Modifier.fillMaxWidth().menuAnchor(), label = { Text("Категория участника *") }, readOnly = true, singleLine = true, shape = RoundedCornerShape(13.dp), trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) })
@@ -377,8 +453,7 @@ fun AccountRoot() {
         if (error != null) Text(error!!, Modifier.padding(top = 8.dp), color = Color(0xFFB2473E), fontSize = 12.sp)
         Button(onClick = {
             if (fullName.trim().length < 2 || organization.isBlank() || position.isBlank()) { error = "Заполните ФИО, организацию и должность или статус." }
-            else if (!Regex("^@[A-Za-z0-9_]{3,32}$").matches(userTag.trim())) { error = "Укажите тег в формате @Trik9040." }
-            else { busy = true; error = null; scope.launch { try { val updated = AccountApi.saveProfile(account, fullName.trim(), organization.trim(), position.trim(), category, interests.split(',').map(String::trim).filter(String::isNotBlank), about.trim(), userTag.trim(), phone.trim(), avatarBytes); SessionStore.save(context, updated.token); onSaved(updated) } catch (e: Exception) { error = e.message ?: "Не удалось сохранить анкету." } finally { busy = false } } }
+            else { busy = true; error = null; scope.launch { try { val updated = AccountApi.saveProfile(account, fullName.trim(), organization.trim(), position.trim(), category, interests.split(',').map(String::trim).filter(String::isNotBlank), about.trim(), phone.trim(), avatarBytes); SessionStore.save(context, updated.token); onSaved(updated) } catch (e: Exception) { error = e.message ?: "Не удалось сохранить анкету." } finally { busy = false } } }
         }, Modifier.fillMaxWidth().padding(top = 15.dp).height(52.dp), enabled = !busy, shape = RoundedCornerShape(14.dp)) {
             if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp) else Text(if (account.profileComplete) "Сохранить изменения" else "Сохранить анкету", fontWeight = FontWeight.SemiBold)
         }
