@@ -52,6 +52,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.io.ByteArrayOutputStream
 import java.security.KeyStore
+import java.time.LocalDate
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -80,6 +81,18 @@ data class AccountSession(
 )
 internal data class CodeResponse(val message: String, val debugCode: String?)
 internal class ApiException(val status: Int, message: String) : Exception(message)
+internal data class ProgramSession(
+    val id: String,
+    val date: LocalDate,
+    val title: String,
+    val startTime: String,
+    val endTime: String,
+    val room: String,
+    val description: String,
+    val speakers: String,
+) {
+    val timeRange: String get() = listOf(startTime, endTime).filter(String::isNotBlank).joinToString("–")
+}
 
 private object SessionStore {
     private val lock = Any()
@@ -113,11 +126,14 @@ private object SessionStore {
 internal object AccountApi {
     private val baseUrl get() = BuildConfig.API_BASE_URL.trimEnd('/') + "/"
 
-    private suspend fun request(path: String, method: String = "GET", body: JSONObject? = null, token: String? = null): JSONObject = withContext(Dispatchers.IO) {
+    private suspend fun request(
+        path: String, method: String = "GET", body: JSONObject? = null, token: String? = null,
+        responseTimeout: Int = 8_000,
+    ): JSONObject = withContext(Dispatchers.IO) {
         val connection = (URL(baseUrl + path.trimStart('/')).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 8_000
-            readTimeout = 8_000
+            readTimeout = responseTimeout
             setRequestProperty("Accept", "application/json")
             if (token != null) setRequestProperty("Authorization", "Bearer $token")
             if (body != null) { doOutput = true; setRequestProperty("Content-Type", "application/json; charset=utf-8") }
@@ -197,20 +213,44 @@ internal object AccountApi {
     }
     suspend fun news(token: String, forceRefresh: Boolean = false): List<Post> {
         val suffix = if (forceRefresh) "?refresh=1" else ""
-        val rows = request("api/v1/news$suffix", token = token).optJSONArray("posts") ?: return emptyList()
+        val rows = request("api/v1/news$suffix", token = token, responseTimeout = 22_000).getJSONArray("posts")
         return (0 until rows.length()).mapNotNull { index ->
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
             val title = row.optString("title").trim()
             if (title.isBlank()) return@mapNotNull null
-            val dateTime = listOf(row.optString("date"), row.optString("startTime")).filter(String::isNotBlank).joinToString(" · ")
-            val label = row.optString("label").trim()
+            val time = listOf(row.optString("startTime"), row.optString("endTime")).filter(String::isNotBlank).joinToString("–")
+            val dateTime = listOf(row.optString("date"), time).filter(String::isNotBlank).joinToString(" · ")
             Post(
                 author = "Команда саммита", initials = "С", org = "Sirius.Biotech",
                 time = dateTime.ifBlank { "Новость" }, title = title, body = row.optString("description"),
-                tags = label.takeIf { it.isNotBlank() && it.uppercase() != "PUBLISHED" }?.let(::listOf).orEmpty(),
+                tags = row.optString("room").trim().takeIf(String::isNotBlank)?.let { listOf("Зал $it") }.orEmpty(),
                 color = if (index % 2 == 0) Mint else Color(0xFFE7EEF7), url = row.optString("url")
             )
         }
+    }
+
+    suspend fun program(token: String, forceRefresh: Boolean = false): List<ProgramSession> {
+        val suffix = if (forceRefresh) "?refresh=1" else ""
+        val rows = request("api/v1/program$suffix", token = token, responseTimeout = 22_000).getJSONArray("sessions")
+        return (0 until rows.length()).mapNotNull { index ->
+            val row = rows.optJSONObject(index) ?: return@mapNotNull null
+            val date = runCatching { LocalDate.parse(row.optString("date")) }.getOrNull() ?: return@mapNotNull null
+            val title = row.optString("title").trim()
+            val id = row.optString("id").trim()
+            if (title.isBlank() || id.isBlank()) return@mapNotNull null
+            val speakers = row.optJSONArray("speakers")?.let { array ->
+                (0 until array.length()).mapNotNull { i -> (array.opt(i) as? String)?.takeIf(String::isNotBlank) }
+            }.orEmpty()
+            ProgramSession(
+                id = id, date = date, title = title,
+                startTime = row.optString("startTime", row.optString("start_time")),
+                endTime = row.optString("endTime", row.optString("end_time")),
+                room = row.optString("room"), description = row.optString("description"),
+                speakers = speakers.joinToString(", ").ifBlank { row.optString("speaker") },
+            )
+        }.distinctBy(ProgramSession::id).sortedWith(
+            compareBy<ProgramSession> { it.date }.thenBy { it.startTime.ifBlank { "99:99" } }.thenBy { it.title }
+        )
     }
     suspend fun saveProfile(account: AccountSession, fullName: String, organization: String, position: String, category: String, interests: List<String>, about: String, phone: String, avatarBytes: ByteArray?): AccountSession {
         val body = JSONObject().put("fullName", fullName).put("organization", organization).put("positionStatus", position)

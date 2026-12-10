@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { randomBytes, randomInt, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS admin_audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id TEXT NOT NULL, action TEXT NOT NULL,
   object_type TEXT NOT NULL, object_id TEXT NOT NULL, created_at TEXT NOT NULL, details_json TEXT NOT NULL DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS local_content (
+  kind TEXT NOT NULL CHECK(kind IN ('posts', 'sessions')),
+  id TEXT NOT NULL, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL,
+  PRIMARY KEY(kind, id)
+);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_users_status ON users(account_status);
 `);
@@ -64,9 +69,12 @@ if (process.env.NODE_ENV === 'production' && !process.env.CHALLENGE_PEPPER) thro
 const loginAttempts = new Map();
 const remoteContentBaseUrl = String(process.env.SIRIUS_CONTENT_BASE_URL || '').replace(/\/$/, '');
 const remoteContentAdminCode = process.env.SIRIUS_CONTENT_ADMIN_CODE || '';
-const remoteContentCacheTtlMs = Math.max(5_000, Number(process.env.SIRIUS_CONTENT_CACHE_TTL_MS || 30_000));
+const localContentToken = process.env.NODE_ENV === 'development' ? process.env.SIRIUS_LOCAL_CONTENT_TOKEN : '';
+const remoteContentCacheTtlMs = Math.max(5_000, Number(process.env.SIRIUS_CONTENT_CACHE_TTL_MS) || 30_000);
 let remoteContentCookie = '';
-let remotePostsCache = null;
+let remoteContentLogin;
+const remoteContentCache = new Map();
+const remoteContentRequests = new Map();
 function guardLogin(key) { const item = loginAttempts.get(key); if (item?.blockedUntil > Date.now()) fail(429, 'LOGIN_RATE_LIMITED', 'Слишком много попыток входа. Попробуйте позже.'); }
 function recordLoginFailure(key) { const item = loginAttempts.get(key) || { count: 0, blockedUntil: 0 }; item.count += 1; if (item.count >= 5) item.blockedUntil = Date.now() + 15 * 60_000; loginAttempts.set(key, item); }
 function clearLoginFailures(key) { loginAttempts.delete(key); }
@@ -193,7 +201,7 @@ function cookieHeader(response) {
 
 async function loginToContentPanel() {
   if (!remoteContentBaseUrl || !remoteContentAdminCode) {
-    fail(503, 'NEWS_SYNC_NOT_CONFIGURED', 'Синхронизация новостей не настроена на сервере.');
+    fail(503, 'CONTENT_SYNC_NOT_CONFIGURED', 'На сервере не настроен доступ к панели организатора.');
   }
   let response;
   try {
@@ -205,11 +213,20 @@ async function loginToContentPanel() {
       body: JSON.stringify({ code: remoteContentAdminCode })
     });
   } catch {
-    fail(502, 'NEWS_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
+    fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
   }
-  if (!response.ok) fail(502, 'NEWS_SOURCE_AUTH_FAILED', 'Не удалось авторизовать сервер в панели организатора.');
-  remoteContentCookie = cookieHeader(response);
-  if (!remoteContentCookie) fail(502, 'NEWS_SOURCE_AUTH_FAILED', 'Панель организатора не выдала серверную сессию.');
+  if (!response.ok) fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Не удалось авторизовать сервер в панели организатора.');
+  await response.body?.cancel();
+  const cookie = cookieHeader(response);
+  if (!cookie) fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Панель организатора не выдала серверную сессию.');
+  return cookie;
+}
+
+async function getContentCookie(rejectedCookie) {
+  if (remoteContentCookie && remoteContentCookie !== rejectedCookie) return remoteContentCookie;
+  remoteContentLogin ??= loginToContentPanel().finally(() => { remoteContentLogin = undefined; });
+  remoteContentCookie = await remoteContentLogin;
+  return remoteContentCookie;
 }
 
 function publishedPosts(payload) {
@@ -221,10 +238,106 @@ function publishedPosts(payload) {
       description: String(row.description || '').trim(),
       date: String(row.date || '').trim(),
       startTime: String(row.start_time || row.startTime || '').trim(),
+      endTime: String(row.end_time || row.endTime || '').trim(),
+      room: String(row.room ?? '').trim(),
       label: String(row.label || '').trim(),
       url: webNewsUrl(row.url)
     }))
     .filter(row => row.title);
+}
+
+function publishedSessions(payload) {
+  return payload.filter(row => {
+    const status = row?.label || row?.status;
+    return status === 'PUBLISHED' || /^ADAPTED\d{4}$/.test(status);
+  }).map(row => {
+    const speakers = Array.isArray(row.speakers) ? row.speakers : [];
+    return {
+      id: String(row.id ?? '').trim(),
+      title: String(row.title ?? '').trim(),
+      date: String(row.date ?? '').trim(),
+      startTime: String(row.start_time ?? '').trim(),
+      endTime: String(row.end_time ?? '').trim(),
+      room: String(row.room ?? '').trim(),
+      description: String(row.description ?? '').trim(),
+      speakers: [...new Set(speakers.map(speaker => String(speaker?.name ?? '').trim()).filter(Boolean))],
+      speaker: String(row.speaker ?? '').trim(),
+    };
+  }).filter(row => row.id && row.title && /^\d{4}-\d{2}-\d{2}$/.test(row.date));
+}
+
+function listLocalContent(kind) {
+  return db.prepare('SELECT payload_json FROM local_content WHERE kind=? ORDER BY rowid DESC')
+    .all(kind).map(row => JSON.parse(row.payload_json));
+}
+
+async function handleLocalContent(req, res, kind, id) {
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {
+    fail(403, 'ADMIN_LOCAL_ONLY', 'Административный API доступен только локально.');
+  }
+  const token = /^Bearer (.+)$/i.exec(req.headers.authorization || '')?.[1];
+  if (!token || !timingSafeEqual(Buffer.from(digest(token), 'hex'), Buffer.from(digest(localContentToken), 'hex'))) {
+    fail(401, 'ADMIN_AUTH_REQUIRED', 'Нужен локальный административный токен.');
+  }
+
+  const method = req.method;
+  if (method === 'GET' && !id) return send(res, 200, listLocalContent(kind));
+  if (!(id ? ['GET', 'PUT', 'PATCH', 'DELETE'] : ['POST']).includes(method)) {
+    res.setHeader('Allow', id ? 'GET, PUT, PATCH, DELETE' : 'GET, POST');
+    fail(405, 'METHOD_NOT_ALLOWED', 'Метод недоступен для этого маршрута.');
+  }
+
+  let body;
+  if (['POST', 'PUT', 'PATCH'].includes(method)) {
+    body = await readJson(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      fail(400, 'INVALID_CONTENT', 'Ожидается JSON-объект.');
+    }
+    if (Object.hasOwn(body, 'id')) {
+      const validId = typeof body.id === 'string' || Number.isSafeInteger(body.id);
+      if (!validId || !/^[A-Za-z0-9_-]{1,128}$/.test(String(body.id)) || (id && id !== String(body.id))) {
+        fail(400, 'INVALID_CONTENT_ID', 'Недопустимый идентификатор записи.');
+      }
+    }
+  }
+
+  const recordId = id ?? String(body.id ?? randomUUID());
+  const selectRecord = db.prepare('SELECT payload_json FROM local_content WHERE kind=? AND id=?');
+  if (method === 'GET') {
+    const existing = selectRecord.get(kind, recordId);
+    if (!existing) fail(404, 'CONTENT_NOT_FOUND', 'Запись не найдена.');
+    return send(res, 200, JSON.parse(existing.payload_json));
+  }
+
+  let record;
+  const now = nowIso();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const existing = selectRecord.get(kind, recordId);
+    if (method === 'POST' && existing) fail(409, 'CONTENT_EXISTS', 'Запись с таким идентификатором уже существует.');
+    if (method !== 'POST' && !existing) fail(404, 'CONTENT_NOT_FOUND', 'Запись не найдена.');
+    if (method === 'DELETE') {
+      db.prepare('DELETE FROM local_content WHERE kind=? AND id=?').run(kind, recordId);
+    } else {
+      const previous = existing && JSON.parse(existing.payload_json);
+      record = { ...(method === 'PATCH' ? previous : {}), ...body, id: previous?.id ?? body.id ?? recordId };
+      if (typeof record.title !== 'string' || !record.title.trim()) {
+        fail(400, 'INVALID_CONTENT', 'Укажите заголовок записи.');
+      }
+      db.prepare(`INSERT INTO local_content(kind,id,payload_json,updated_at) VALUES(?,?,?,?)
+        ON CONFLICT(kind,id) DO UPDATE SET payload_json=excluded.payload_json,updated_at=excluded.updated_at`)
+        .run(kind, recordId, JSON.stringify(record), now);
+    }
+    db.prepare('INSERT INTO admin_audit_log(actor_id,action,object_type,object_id,created_at) VALUES(?,?,?,?,?)')
+      .run('local-content', method, kind, recordId, now);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  if (method === 'DELETE') return res.writeHead(204, { 'Cache-Control': 'no-store' }).end();
+  if (method === 'POST') res.setHeader('Location', `/admin/api/${kind}/${recordId}`);
+  return send(res, method === 'POST' ? 201 : 200, record);
 }
 
 function webNewsUrl(value) {
@@ -237,31 +350,48 @@ function webNewsUrl(value) {
   }
 }
 
-async function fetchRemotePosts(force = false) {
-  if (!force && remotePostsCache && Date.now() - remotePostsCache.fetchedAt < remoteContentCacheTtlMs) return remotePostsCache;
-  if (!remoteContentCookie) await loginToContentPanel();
+async function readRemoteContent(kind, cookie) {
   let response;
   try {
-    const readPosts = () => fetch(`${remoteContentBaseUrl}/admin/api/posts`, {
+    response = await fetch(`${remoteContentBaseUrl}/admin/api/${kind}`, {
       redirect: 'error',
       signal: AbortSignal.timeout(5_000),
-      headers: { 'Accept': 'application/json', 'Cookie': remoteContentCookie }
+      headers: { 'Accept': 'application/json', 'Cookie': cookie }
     });
-    response = await readPosts();
-    if (response.status === 401 || response.status === 403) {
-      remoteContentCookie = '';
-      await loginToContentPanel();
-      response = await readPosts();
-    }
   } catch {
-    fail(502, 'NEWS_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
+    fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
   }
-  if (!response.ok) fail(502, 'NEWS_SOURCE_UNAVAILABLE', 'Не удалось загрузить новости из панели организатора.');
+  return response;
+}
+
+async function loadRemoteContent(kind) {
+  const cookie = await getContentCookie();
+  let response = await readRemoteContent(kind, cookie);
+  if (response.status === 401 || response.status === 403) {
+    await response.body?.cancel();
+    response = await readRemoteContent(kind, await getContentCookie(cookie));
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Не удалось загрузить данные из панели организатора.');
+  }
   let payload;
   try { payload = await response.json(); }
-  catch { fail(502, 'NEWS_SOURCE_INVALID', 'Панель организатора вернула некорректный ответ.'); }
-  remotePostsCache = { posts: publishedPosts(payload), fetchedAt: Date.now(), syncedAt: nowIso() };
-  return remotePostsCache;
+  catch { fail(502, 'CONTENT_SOURCE_INVALID', 'Панель организатора вернула некорректный ответ.'); }
+  if (!Array.isArray(payload)) fail(502, 'CONTENT_SOURCE_INVALID', 'Панель организатора вернула данные в неизвестном формате.');
+  const records = kind === 'posts' ? publishedPosts(payload) : publishedSessions(payload);
+  const result = { [kind]: records, fetchedAt: Date.now(), syncedAt: nowIso() };
+  remoteContentCache.set(kind, result);
+  return result;
+}
+
+function fetchRemoteContent(kind, force) {
+  const cached = remoteContentCache.get(kind);
+  if (!force && cached && Date.now() - cached.fetchedAt < remoteContentCacheTtlMs) return cached;
+  if (!remoteContentRequests.has(kind)) {
+    remoteContentRequests.set(kind, loadRemoteContent(kind).finally(() => remoteContentRequests.delete(kind)));
+  }
+  return remoteContentRequests.get(kind);
 }
 function readProfile(body) {
   const fullName = String(body.fullName || '').trim();
@@ -300,6 +430,11 @@ const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname.replace(/\/$/, '');
     if (req.method === 'GET' && path === '/health') return send(res, 200, { ok: true, service: 'sirius-api', database: 'sqlite', time: nowIso() });
+
+    const localContentRoute = /^\/admin\/api\/(posts|sessions)(?:\/([A-Za-z0-9_-]{1,128}))?$/.exec(path);
+    if (localContentToken && localContentRoute) {
+      return await handleLocalContent(req, res, localContentRoute[1], localContentRoute[2]);
+    }
 
     if (req.method === 'POST' && path === '/api/v1/auth/register') {
       const body = await readJson(req); const email = normalizeEmail(body.email); const password = String(body.password || '');
@@ -372,10 +507,15 @@ const server = createServer(async (req, res) => {
       })) });
     }
 
-    if (req.method === 'GET' && path === '/api/v1/news') {
+    if (req.method === 'GET' && ['/api/v1/news', '/api/v1/program'].includes(path)) {
       getAuth(req);
-      const result = await fetchRemotePosts(url.searchParams.get('refresh') === '1');
-      return send(res, 200, { posts: result.posts, syncedAt: result.syncedAt });
+      const kind = path === '/api/v1/news' ? 'posts' : 'sessions';
+      if (!remoteContentAdminCode && localContentToken) {
+        const local = listLocalContent(kind);
+        return send(res, 200, kind === 'posts' ? { posts: publishedPosts(local), syncedAt: nowIso() } : { sessions: local });
+      }
+      const result = await fetchRemoteContent(kind, url.searchParams.get('refresh') === '1');
+      return send(res, 200, { [kind]: result[kind], syncedAt: result.syncedAt });
     }
 
     if (req.method === 'POST' && path === '/api/v1/venue/route') {
