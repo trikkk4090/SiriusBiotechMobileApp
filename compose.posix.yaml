@@ -1,0 +1,7 @@
+# File mounts preserve the host UID and mode on Linux. Keep the two host
+# files private and let Compose supply their contents as container secrets.
+secrets:
+  pg_owner: !override
+    environment: SIRIUS_PG_OWNER_SECRET
+  pg_password: !override
+    environment: SIRIUS_PG_APP_SECRET

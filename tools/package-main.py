@@ -8,7 +8,8 @@ root = Path(__file__).resolve().parents[1]
 out = root / 'build'
 out.mkdir(exist_ok=True)
 common = [
-    'SERVER.md', 'SECURITY.md', 'compose.main.yaml', 'start-server.cmd', 'start-server.sh',
+    'SERVER.md', 'SECURITY.md', 'compose.main.yaml', 'compose.posix.yaml', 'start-server.cmd', 'start-server.sh',
+    'tools/check-access.mjs',
     'tools/start-server.ps1', 'backend/pg/bootstrap.sql', 'server-config/server.env.example',
     'backend/Dockerfile.main', 'backend/Dockerfile.main.dockerignore',
     'backend/ai/NOTICE.txt', 'backend/ai/LICENSE-APACHE-2.0.txt',
@@ -46,7 +47,11 @@ def package(name, files, offline=False):
     temp = target.with_suffix('.tmp')
     with ZipFile(temp, 'w', compression=ZIP_DEFLATED, compresslevel=1) as archive:
         for file in files:
-            archive.write(root / file, file)
+            if file.endswith('.sh'):
+                # A Windows checkout can otherwise break /bin/sh on the target host.
+                archive.writestr(file, (root / file).read_bytes().replace(b'\r\n', b'\n'))
+            else:
+                archive.write(root / file, file)
         archive.write(apk, 'Sirius-Biotech.apk')
         if offline:
             archive.write(images, 'main-images.tar', compress_type=ZIP_STORED)

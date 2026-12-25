@@ -28,10 +28,15 @@ function Start-GmailUplink {
 }
 
 try {
+    New-Item -ItemType Directory -Force 'server-config/public' | Out-Null
     $names = @('server-config/postgres-owner', 'server-config/postgres-password')
     if (-not ((Test-Path $names[0]) -and (Test-Path $names[1]))) {
+        # Compose can select a different project through the environment or .env.
+        $config = docker @compose config --format json | ConvertFrom-Json
+        $volume = $config.volumes.'postgres-data'.name
+        if ($LASTEXITCODE -or !$volume) { throw 'Cannot determine the PostgreSQL volume.' }
         $volumes = docker volume ls --format '{{.Name}}'
-        if ($LASTEXITCODE -or ($volumes -contains 'sirius-main_postgres-data') -or (Test-Path $names[0]) -or (Test-Path $names[1])) {
+        if ($LASTEXITCODE -or ($volumes -contains $volume) -or (Test-Path $names[0]) -or (Test-Path $names[1])) {
             throw 'PostgreSQL credentials missing. Restore the two original server-config files.'
         }
         $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
@@ -45,7 +50,6 @@ try {
         } finally { $rng.Dispose() }
     }
     if ((Test-Path 'server-config/server.env') -and !(Test-Path 'server-config/public/server.env')) {
-        New-Item -ItemType Directory -Force 'server-config/public' | Out-Null
         Copy-Item -LiteralPath 'server-config/server.env' -Destination 'server-config/public/server.env'
     }
     if (Test-Path -LiteralPath 'backend/data/panel-code.dpapi') {
