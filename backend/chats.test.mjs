@@ -68,6 +68,10 @@ test('private chat history persists, paginates, and can be retrieved only by its
   const retry = await send(alice, bob, 'Привет!', clientId);
   assert.equal(retry.status, 200);
   assert.deepEqual((await retry.json()).message, message);
+  const push = async user => (await fetch(new URL('/api/v1/push?after=0&wait=0',base), { headers:headers(user) })).json();
+  assert.deepEqual((await push(alice)).events, []);
+  assert.deepEqual((await push(bob)).events, [{id:1,action:'message'}]);
+  assert.deepEqual((await push(carol)).events, []);
   assert.equal((await send(alice, carol, 'Привет!', clientId)).status, 409);
 
   const replyResponse = await send(bob, alice, 'Ответ');

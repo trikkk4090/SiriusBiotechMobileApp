@@ -12,6 +12,8 @@ import {startPanel} from './panel.mjs';
 import {createRecommendations} from '../recommendations.mjs';
 import {validateAvatar} from '../media.mjs';
 import {mailer} from '../mail.mjs';
+import {push} from './push.mjs';
+import {wakePush} from '../push.mjs';
 
 const env=process.env;
 const source=env.SIRIUS_IMPORT_SQLITE;
@@ -23,12 +25,14 @@ const timer=setInterval(()=>expire().catch(()=>console.error('Meeting clock erro
 setInterval(()=>query('DELETE FROM rate_events WHERE at<$1',[Date.now()-3600000])
   .then(()=>query('DELETE FROM sessions WHERE expires_at<$1',[Date.now()]))
   .then(()=>query('DELETE FROM email_challenges WHERE expires_at<$1',[Date.now()]))
+  .then(()=>query("DELETE FROM push_events WHERE created_at<=now()-interval '24 hours'"))
   .catch(()=>console.error('Cleanup error')),900000).unref();
 
 let revision=randomUUID(),cache,profiles=[];
 const waiters=new Set(), personalRevision=new Map();
 const current=id=>personalRevision.get(id)??revision;
 function changed(table) {
+  if(table?.startsWith('push:'))return wakePush(table.slice(5));
   if(table?.startsWith('pair:')){
     const [,a,b]=table.split(':');
     personalRevision.set(a,randomUUID());
@@ -153,6 +157,7 @@ async function handle(req,res){
   if(get&&path==='/api/v1/users/me')return ok({user:await bundle({...await authenticate(req,false,true),loadedProfile:true})});
   if(method==='PUT'&&['/api/v1/users/me/profile','/api/v1/users/me/draft'].includes(path))
     return ok(await profile(req,await authenticate(req,false),path.endsWith('/draft')));
+  if(get&&path==='/api/v1/push')return push(req,res,url);
   const auth=await authenticate(req);
   const {id}=auth;
   if(get&&['/api/v1/participants','/api/v1/recommendations'].includes(path))return directory(req,res,url,id);

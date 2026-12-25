@@ -10,6 +10,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadVenueRouting, makeVenueRoute, VenueRouteError } from './venue-routing.mjs';
 import { createMeetingService } from './meetings.mjs';
+import { demoPush } from './demo/push.mjs';
 import { createRecommendations } from './recommendations.mjs';
 import { mailer as smtpMailer } from './mail.mjs';
 
@@ -181,6 +182,7 @@ function normalizePhone(value) {
 class HttpError extends Error { constructor(status, code, message) { super(message); this.status = status; this.code = code; } }
 const fail = (status, code, message) => { throw new HttpError(status, code, message); };
 const meetings = createMeetingService(db, fail);
+const push = demoPush(db, getAuth, send, fail);
 let catalogRevision = randomUUID();
 const catalogWaiters = new Set();
 function catalogChanged() {
@@ -316,7 +318,7 @@ function newSession(userId) {
     .run(digest(token), userId, Date.now() + 30 * 24 * 60 * 60_000, nowIso());
   return token;
 }
-function getAuth(req, { requireProfile = true } = {}) {
+function getAuth(req, { requireProfile = true, renew = true } = {}) {
   const token = /^Bearer (.+)$/i.exec(req.headers.authorization || '')?.[1];
   if (!token) fail(401, 'AUTH_REQUIRED', 'Войдите в аккаунт.');
   const row = db.prepare(`SELECT u.id,u.email,u.account_status,p.completed FROM sessions s JOIN users u ON u.id=s.user_id
@@ -325,7 +327,7 @@ function getAuth(req, { requireProfile = true } = {}) {
   if (!row || row.account_status !== 'active') fail(401, 'SESSION_EXPIRED', 'Сеанс завершён. Войдите снова.');
   if (!allowedEmail(row.email)) fail(401, 'SESSION_EXPIRED', 'Доступ отозван. Обратитесь к организатору.');
   if (requireProfile && !row.completed) fail(403, 'PROFILE_REQUIRED', 'Сначала заполните анкету участника.');
-  db.prepare('UPDATE sessions SET expires_at=? WHERE token_hash=?').run(Date.now() + 30 * 86400000, digest(token));
+  if (renew) db.prepare('UPDATE sessions SET expires_at=? WHERE token_hash=?').run(Date.now() + 30 * 86400000, digest(token));
   return { ...row, token };
 }
 function bundle(user) {
@@ -714,6 +716,7 @@ const server = createServer(async (req, res) => {
       ...(demo && { demo: true, mail: 'mailpit' }),
       ...(!demo && { mail: localInbox ? 'mailpit' : 'smtp', content: remoteContentAdminCode ? 'panel' : localOperators.size ? 'local' : 'none' }),
     });
+    if (req.method === 'GET' && path === '/api/v1/push') return await push(req,res,url);
     if (req.method === 'GET' && path === '/api/v1/recommendations') {
       return send(res, 200, recommendations.forUser(getAuth(req).id));
     }

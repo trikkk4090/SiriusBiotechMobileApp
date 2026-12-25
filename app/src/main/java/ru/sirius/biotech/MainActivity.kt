@@ -1,6 +1,8 @@
 package ru.sirius.biotech
 
 import android.os.Bundle
+import android.content.Intent
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -61,9 +63,17 @@ internal val Canvas = Color(0xFFF5F7F6)
 internal val Line = Color(0xFFE8EDEC)
 
 class MainActivity : ComponentActivity() {
+    internal var pushTap by mutableStateOf<Intent?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null && intent.hasExtra(PUSH_DESTINATION)) pushTap = intent
         setContent { AccountRoot() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.hasExtra(PUSH_DESTINATION)) pushTap = intent
     }
 }
 
@@ -148,6 +158,23 @@ internal fun MainExperience(
         }
     }
 
+    PushPermission(account.token)
+    val activity = LocalActivity.current as? MainActivity
+    val tap = activity?.pushTap
+    var noticesKey by remember { mutableIntStateOf(0) }
+    LaunchedEffect(tap) {
+        val destination = tap?.getStringExtra(PUSH_DESTINATION) ?: return@LaunchedEffect
+        activity?.pushTap = null
+        profileOpen = false
+        selectedPerson = null
+        chatWith = null
+        meetingPerson = null
+        if (destination == "chats") selectTab(MainTab.Chats)
+        else {
+            noticesKey++
+            notificationsOpen = true
+        }
+    }
     LaunchedEffect(pager.settledPage) { focusManager.clearFocus() }
 
     suspend fun refreshNews(force: Boolean) {
@@ -317,7 +344,7 @@ internal fun MainExperience(
             else -> Column(Modifier.fillMaxSize().padding(padding)) {
                 TopBar(initials = initials, avatarBytes = account.avatarBytes, onProfile = { profileOpen = true }, onNotifications = { notificationsOpen = true })
                 if (notificationsOpen) {
-                    NotificationsScreen(account.token, onBack = { selectTab(MainTab.Feed) })
+                    key(noticesKey) { NotificationsScreen(account.token, onBack = { selectTab(MainTab.Feed) }) }
                 } else HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { page ->
                     when (MainTab.entries[page]) {
                         MainTab.Feed -> FeedScreen(

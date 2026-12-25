@@ -511,10 +511,11 @@ private fun AvailabilityDialog(token: String, close: () -> Unit) {
 internal fun NotificationsScreen(token: String, onBack: () -> Unit) {
     var rows by remember(token) { mutableStateOf<List<org.json.JSONObject>?>(null) }
     var error by remember { mutableStateOf("") }
-    val names = mapOf("pending" to "Возможная встреча", "confirmed" to "Встреча принята", "expired" to "Время истекло",
-        "withdrawn" to "Заявка отозвана", "counter" to "Предложено другое время", "cancelled" to "Встреча отменена",
-        "completed" to "Встреча завершена", "declined" to "Заявка отклонена", "reminder" to "Встреча скоро начнётся")
     LaunchedEffect(token) {
+        if (BuildConfig.BUILD_TYPE == "expert") {
+            rows = emptyList()
+            return@LaunchedEffect
+        }
         try {
             val data = AccountApi.notices(token)
             rows = List(data.length()) { data.getJSONObject(it) }
@@ -525,6 +526,7 @@ internal fun NotificationsScreen(token: String, onBack: () -> Unit) {
             Text("Уведомления", Modifier.weight(1f), color = Ink, fontWeight = FontWeight.Bold, fontSize = 20.sp)
             TextButton(onClick = onBack) { Text("Закрыть") }
         }
+        PushSettings()
         if (error.isNotEmpty()) MeetingError(error)
         else if (rows == null) LinearProgressIndicator()
         else if (rows.isNullOrEmpty()) Text("Пока нет уведомлений", color = Muted)
@@ -533,7 +535,7 @@ internal fun NotificationsScreen(token: String, onBack: () -> Unit) {
                 val slot = MeetingSlot(n.getString("startsAt"), emptyList())
                 Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color.White)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(names[n.getString("action")].orEmpty(), color = Teal, fontWeight = FontWeight.Bold)
+                        Text(pushTitle(n.getString("action")).orEmpty(), color = Teal, fontWeight = FontWeight.Bold)
                         Text(n.getString("topic") + " · " + n.getString("peer"), color = Ink)
                         Text("${slot.dayLabel} · ${slot.timeLabel} МСК · Стол " + n.getString("tableId"))
                         if (n.optString("reason").isNotBlank()) Text(n.getString("reason"))

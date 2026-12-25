@@ -176,7 +176,13 @@ internal object SessionStore {
                 .put("at", System.currentTimeMillis()).put("meetings", rows))
         }
     }
-    fun clear(context: Context) { context.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE).edit().clear().apply() }
+    fun savePushPosition(context: Context, token: String, next: Long) {
+        write(context, "push", JSONObject().put("token", token).put("next", next))
+    }
+    fun clear(context: Context) {
+        context.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+        ForumPush.stop(context)
+    }
 }
 
 internal object AccountApi {
@@ -193,6 +199,16 @@ internal object AccountApi {
     }
 
     fun standAddress() = URL(baseUrl).authority
+
+    suspend fun pushEvents(token: String, after: Long?, server: String): JSONObject =
+        request("api/v1/push" + (after?.let { "?after=$it" } ?: ""), token = token,
+            responseTimeout = 60_000, endpoint = server)
+
+    fun pushServer(context: Context): String {
+        val url = if (canSelectServer) context.getSharedPreferences("stand", Context.MODE_PRIVATE)
+            .getString("url", null) else null
+        return (url ?: BuildConfig.API_BASE_URL).trimEnd('/') + "/"
+    }
 
     suspend fun selectStand(context: Context, input: String) {
         check(canSelectServer)

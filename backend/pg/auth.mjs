@@ -95,7 +95,7 @@ async function consume(email,purpose,code) {
   await query('DELETE FROM email_challenges WHERE email=$1 AND purpose=$2',[email,purpose]);
   return true;
 }
-export async function authenticate(req,full=true,includeProfile=false) {
+export async function authenticate(req,full=true,includeProfile=false,renew=true) {
   const token=digest(/^Bearer (.+)$/i.exec(req.headers.authorization||'')?.[1]||'');
   const user=await one(`SELECT u.id,u.email,u.password_hash,s.expires_at,c.version,f.settings,
     ${includeProfile?'p.*':'p.completed'} FROM sessions s
@@ -106,7 +106,7 @@ export async function authenticate(req,full=true,includeProfile=false) {
   open(user.settings);
   if(full && (!user.completed || user.version!==String(user.settings.policyVersion)))
     fail(403,'PROFILE_REQUIRED','Примите условия и заполните профиль.');
-  if(Number(user.expires_at)<Date.now()+lifetime-30000) await query('UPDATE sessions SET expires_at=$1 WHERE token_hash=$2',[Date.now()+lifetime,token]);
+  if(renew && Number(user.expires_at)<Date.now()+lifetime-30000) await query('UPDATE sessions SET expires_at=$1 WHERE token_hash=$2',[Date.now()+lifetime,token]);
   return {...user,token};
 }
 export async function bundle(user) {

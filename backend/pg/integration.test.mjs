@@ -58,6 +58,10 @@ test('PostgreSQL accounts, concurrent booking, chat, policy and admissions',asyn
     return {email,token,id:user.id};
   }
   const [a,b,c,d]=await Promise.all(Array.from({length:4},register));
+  const inbox=(who,after=0)=>api(who.token,'push?wait=0&after='+after);
+  await api('','push',null,401);
+  await api(a.token,'push?after=-1',null,400);
+  assert.equal((await api(a.token,'push')).next,0);
   const password='twelve characters';
   await api(a.token,'users/me/password',{newPassword:password,repeat:password});
   const login=await api('','auth/login',{email:a.email,password});
@@ -117,10 +121,31 @@ test('PostgreSQL accounts, concurrent booking, chat, policy and admissions',asyn
   assert.equal((await api(u.token,'participants/'+v.id+'/contacts')).email,v.email);
   await act(u,'cancel',400,{version:3});
   await act(u,'cancel',200,{version:3,reason:'Перенос'});
+  for (const who of [u,v]) {
+    const notices=await inbox(who);
+    assert.deepEqual(notices.events.map(e=>e.action),['pending','counter','confirmed','cancelled']);
+    assert.deepEqual((await api(who.token,'push')).events,[]);
+    assert.deepEqual((await inbox(who,notices.next)).events,[]);
+  }
+  assert.deepEqual((await inbox(w)).events.map(e=>e.action),['pending']);
   assert.equal((await api(u.token,'participants/'+v.id+'/contacts')).email,undefined);
   const path='chats/'+v.id+'/messages';
-  const msg=await api(u.token,path,{text:'Тест',clientId:randomUUID()},201);
+  const before=(await api(v.token,'push')).next;
+  const waiting=fetch('http://127.0.0.1:'+cfg.port+'/api/v1/push?after='+before,{
+    headers:{authorization:'Bearer '+v.token},signal:AbortSignal.timeout(6500)});
+  await new Promise(resolve=>setTimeout(resolve,120));
+  const body={text:'Тест',clientId:randomUUID()};
+  const msg=await api(u.token,path,body,201);
+  assert.deepEqual(await (await waiting).json(),{events:[{id:before+1,action:'message'}],next:before+1});
+  await api(u.token,path,body);
   await api(u.token,'chats/messages/'+msg.message.id,{text:'Правка',revision:msg.message.revision},200,'PUT');
+  assert.equal((await inbox(v,before)).events.length,1);
+  assert.deepEqual((await inbox(u,before)).events,[]);
+  const gone=await api(u.token,path,{text:'Для удаления',clientId:randomUUID()},201);
+  await api(u.token,'chats/messages/'+gone.message.id,null,200,'DELETE');
+  const reconnected=await inbox(v,before+1);
+  assert.equal(reconnected.next,before+2);
+  assert.deepEqual(reconnected.events,[]);
   await api(v.token,'chats/changes');
   await api(v.token,'chats/messages');
   await api(v.token,'notices');
@@ -134,6 +159,7 @@ test('PostgreSQL accounts, concurrent booking, chat, policy and admissions',asyn
   await api(u.token,'meetings/personal',hidden,409,'PUT');
   await api(admin,'admin/api/forum',{closed:[{startsAt:invite.startsAt}]},409);
   await api(admin,'admin/api/cancel',{id:invite.id,version:1,reason:'Тест'});
+  for(const who of [u,v])assert.equal((await inbox(who)).events.at(-1).action,'cancelled');
   const proposeAgain=async()=> (await api(u.token,'meetings',request(v,4),201)).meeting;
   const withdraw=await proposeAgain();
   await api(u.token,'meetings/'+withdraw.id+'/withdraw',{clientId:randomUUID(),version:1});
@@ -149,6 +175,7 @@ test('PostgreSQL accounts, concurrent booking, chat, policy and admissions',asyn
   assert.equal((await one('SELECT status FROM meetings WHERE id=$1',past.id)).status,'expired');
   assert.equal((await api(u.token,'participants/'+v.id+'/contacts')).email,v.email);
   await permit(w.email,'block');
+  await api(w.token,'push',null,401);
   await api(w.token,'meetings',null,401);
   assert.equal((await api(z.token,'meetings')).meetings[0].status,'cancelled');
   await permit(w.email,'unblock');
@@ -167,6 +194,7 @@ test('PostgreSQL accounts, concurrent booking, chat, policy and admissions',asyn
   assert.equal((await save(photo(mpf))).user.profile.avatarBase64,photo(mpf).avatarBase64);
   await api(admin,'admin/api/forum',{policy:'Новые условия'});
   await api(v.token,'meetings',null,403);
+  await api(v.token,'push',null,403);
   const current=(await api(v.token,'users/me')).user;
   assert.equal(current.consentRequired,true);
   assert.equal((await one('SELECT count(*) n FROM active_profiles')).n,'0');

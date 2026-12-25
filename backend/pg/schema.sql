@@ -153,3 +153,41 @@ CREATE OR REPLACE VIEW active_profiles AS
   WHERE u.account_status='active' AND a.enabled AND NOT a.blocked AND p.completed=1
     AND c.version=(SELECT settings->>'policyVersion' FROM forum WHERE id=1);
 CREATE OR REPLACE TRIGGER policy_changes AFTER UPDATE ON forum FOR EACH STATEMENT EXECUTE FUNCTION notify_changes();
+
+-- Serialise positions per recipient. A global sequence could skip an earlier,
+-- still uncommitted delivery when two transactions finish in reverse order.
+CREATE TABLE IF NOT EXISTS push_heads (
+  user_id text PRIMARY KEY REFERENCES users ON DELETE CASCADE, pos bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS push_events (
+  user_id text REFERENCES users ON DELETE CASCADE, pos bigint NOT NULL, action text NOT NULL,
+  message_id integer, notice_id integer, created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(user_id,pos)
+);
+CREATE INDEX IF NOT EXISTS push_expiry ON push_events(created_at);
+CREATE OR REPLACE FUNCTION enqueue_push() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  target text;
+  position_id bigint;
+  kind text;
+  msg integer;
+  notice integer;
+BEGIN
+  IF TG_TABLE_NAME='notices' THEN
+    target:=NEW.user_id;
+    kind:=NEW.action;
+    notice:=NEW.id;
+  ELSE
+    target:=NEW.recipient_id;
+    kind:='message';
+    msg:=NEW.id;
+  END IF;
+  INSERT INTO push_heads(user_id,pos) VALUES(target,1)
+    ON CONFLICT(user_id) DO UPDATE SET pos=push_heads.pos+1 RETURNING pos INTO position_id;
+  INSERT INTO push_events(user_id,pos,action,message_id,notice_id)
+    VALUES(target,position_id,kind,msg,notice);
+  PERFORM pg_notify('sirius_changes','push:'||target);
+  RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER meeting_push AFTER INSERT ON notices FOR EACH ROW EXECUTE FUNCTION enqueue_push();
+CREATE OR REPLACE TRIGGER chat_push AFTER INSERT ON chat_messages FOR EACH ROW EXECUTE FUNCTION enqueue_push();
