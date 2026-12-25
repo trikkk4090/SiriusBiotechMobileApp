@@ -27,6 +27,18 @@ Android-приложение для участников форума, серв�
 
 Используйте тестовые данные и доверенную локальную сеть. При стандартном запуске письма остаются в локальном ящике, подключать Gmail или внешнюю панель не требуется. Рабочие базы данных, переписки и секреты в архив не входят.
 
+## Проверка комплекта и сборка из исходников
+
+Для дополнительной проверки после распаковки запустите `python tools/check-download.py` из корня проекта. Нужен только Python 3. Скрипт сверяет контрольные суммы обеих сборок, всех частей модели и токенизатора, а также сравнивает данные маршрутизации в приложениях с исходными файлами SBS. [Контрольные суммы APK](APK-SHA256SUMS).
+
+Для сборки Android установите JDK 21 и Android SDK 35. В Windows выполните команду ниже, на Linux или macOS замените `.\gradlew.bat` на `sh gradlew`.
+
+```powershell
+.\gradlew.bat :app:assembleDebug :app:assembleExpert :app:testDebugUnitTest
+```
+
+Результаты сборки находятся в `app/build/outputs/apk/debug/` и `app/build/outputs/apk/expert/`. При установке поверх готового APK может потребоваться удалить предыдущую тестовую сборку, поскольку Android Studio создаёт свой ключ подписи на каждом компьютере.
+
 ## Сборка дистрибутивов
 
 Для подготовки архивов на x86-64 соберите `.\gradlew.bat :app:assembleDebug '-PsiriusDebugApiBaseUrl=http://10.0.2.2:8080/'` и `docker compose -f compose.main.yaml build api`. Получите образ Mailpit через `docker compose -f compose.main.yaml pull mailpit`. Выполните `docker image save -o build/main-images.tar sirius-public-api:local axllent/mailpit:v1.35.1`, затем `python tools/package-main.py`. В `build` появятся `Sirius-Main-Offline-x64.zip` и `Sirius-Main-Source.zip`. Обоим нужен Docker. Скрипт включает только файлы из явного списка.
