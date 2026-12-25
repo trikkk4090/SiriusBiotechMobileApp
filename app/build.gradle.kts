@@ -10,6 +10,25 @@ plugins {
 val debugApiBaseUrl = providers.gradleProperty("siriusDebugApiBaseUrl").orElse("http://10.0.2.2:8080/")
 val releaseApiBaseUrl = providers.gradleProperty("siriusReleaseApiBaseUrl")
 
+val sbsNavigator = rootProject.file(providers.gradleProperty("sbsNavigatorDir").get())
+val sbsCore = sbsNavigator.resolve("src/main/java/com/gmcnav/navi/core")
+val sbsMap = sbsNavigator.resolve("src/main/assets/map")
+val sbsMapFiles = listOf("places.json", "stairs.json", "walked.json", "nav1.u16", "nav2.u16", "nav3.u16")
+val sbsAssets = layout.buildDirectory.dir("generated/sbs-navigation-assets")
+
+check(sbsCore.resolve("Planner.kt").isFile && sbsMapFiles.all { sbsMap.resolve(it).isFile }) {
+    "sbsNavigatorDir must contain the navigator module and its complete routing assets: ${sbsNavigator.path}"
+}
+
+val stageSbsNavigation = tasks.register<Sync>("stageSbsNavigation") {
+    from(sbsMap) {
+        include(sbsMapFiles)
+        into("sbs/map")
+    }
+    into(sbsAssets)
+}
+tasks.named("preBuild").configure { dependsOn(stageSbsNavigation) }
+
 android {
     namespace = "ru.sirius.biotech"
     compileSdk = 35
@@ -23,6 +42,11 @@ android {
     }
 
     buildFeatures { compose = true; buildConfig = true }
+    sourceSets.named("main") {
+        java.srcDir("src/sbs/java")
+        java.srcDir(sbsCore)
+        assets.srcDir(sbsAssets)
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -38,6 +62,13 @@ android {
                 "siriusDebugApiBaseUrl must be an HTTP(S) URL without credentials, query, or fragment"
             }
             buildConfigField("String", "API_BASE_URL", "\"${url.toASCIIString()}\"")
+        }
+        create("expert") {
+            initWith(getByName("debug"))
+            matchingFallbacks += "debug"
+            applicationIdSuffix = ".expert"
+            signingConfig = signingConfigs.getByName("debug")
+            buildConfigField("String", "API_BASE_URL", "\"http://10.0.2.2:18080/\"")
         }
     }
 }

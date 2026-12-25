@@ -7,9 +7,19 @@ import { fileURLToPath } from 'node:url';
 import { loadVenueRouting, makeVenueRoute, VenueRouteError } from './venue-routing.mjs';
 import { createMeetingService } from './meetings.mjs';
 import { createRecommendations } from './recommendations.mjs';
-import { mailer } from './mail.mjs';
+import { mailer as smtpMailer } from './mail.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
+const demo = process.env.SIRIUS_DEMO === 'true' ? await import('./demo/stand.mjs') : null;
+if (demo && (process.env.NODE_ENV !== 'development' || !process.env.SIRIUS_DB_PATH ||
+    !process.env.SIRIUS_LOCAL_CONTENT_TOKEN || process.env.SIRIUS_CONTENT_ADMIN_CODE)) {
+  throw new Error('Demo requires development mode, a separate database and local content only.');
+}
+const development = process.env.NODE_ENV === 'development';
+const localInbox = Boolean(demo) || (development && process.env.SIRIUS_LOCAL_INBOX === 'true');
+const webAdmin = Boolean(demo) || (development && process.env.SIRIUS_WEB_ADMIN === 'true');
+const localTools = localInbox || webAdmin ? await import('./demo/stand.mjs') : null;
+const mailer = localInbox ? localTools.demoMailer(Boolean(demo)) : smtpMailer;
 const dbPath = resolve(process.env.SIRIUS_DB_PATH || `${root}/data/sirius-dev.sqlite`);
 mkdirSync(dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
@@ -111,8 +121,6 @@ if (profileColumns.has('user_tag')) {
 db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_phone_unique ON profiles(phone_normalized) WHERE phone_normalized <> '';");
 const nowIso = () => new Date().toISOString();
 const digest = value => createHash('sha256').update(value).digest('hex');
-const challengePepper = process.env.CHALLENGE_PEPPER || 'local-only-pepper';
-const challengeDigest = value => createHash('sha256').update(challengePepper + ':' + value).digest('hex');
 if (process.env.NODE_ENV === 'production' && !process.env.CHALLENGE_PEPPER) throw new Error('CHALLENGE_PEPPER must be configured in production.');
 const loginAttempts = new Map();
 const remoteContentAdminCode = process.env.SIRIUS_CONTENT_ADMIN_CODE || '';
@@ -132,6 +140,8 @@ const hashPassword = password => {
   const salt = randomBytes(16).toString('hex');
   return { salt, hash: scryptSync(password, salt, 64).toString('hex') };
 };
+const challengePepper = demo ? demo.prepareStand(db, hashPassword) : (process.env.CHALLENGE_PEPPER || 'local-only-pepper');
+const challengeDigest = value => createHash('sha256').update(challengePepper + ':' + value).digest('hex');
 const passwordMatches = (password, salt, expectedHex) => {
   const actual = scryptSync(password, salt, 64);
   const expected = Buffer.from(expectedHex, 'hex');
@@ -237,19 +247,23 @@ function requireAdmission(email) {
 }
 const sending = new Set();
 const mailHistory = new Map();
+const mailRateLimitPausedUntil = development ? Date.parse(process.env.SIRIUS_MAIL_RATE_LIMIT_PAUSED_UNTIL ?? '') : NaN;
 async function createChallenge(email, purpose, registration) {
   const previous = db.prepare('SELECT sent_at FROM email_challenges WHERE email=? AND purpose=?').get(email, purpose);
   const now = Date.now();
   const key = purpose + ':' + email;
-  if (sending.has(key) || (previous && now - previous.sent_at < 60_000)) {
+  const rateLimitPaused = now < mailRateLimitPausedUntil;
+  if (sending.has(key) || (!rateLimitPaused && previous && now - previous.sent_at < 60_000)) {
     fail(429, 'RESEND_TOO_SOON', 'Повторная отправка кода будет доступна через минуту.');
   }
   const history = (mailHistory.get(email) || []).filter(time => now - time < 3600000);
-  if (history.length >= 5 || sending.size >= 8) fail(429, 'MAIL_RATE_LIMITED', 'Слишком много запросов. Попробуйте позже.');
+  if (sending.size >= 8 || (!rateLimitPaused && history.length >= 5)) {
+    fail(429, 'MAIL_RATE_LIMITED', 'Слишком много запросов. Попробуйте позже.');
+  }
   if (!mailer.configured) fail(503, 'MAILER_NOT_CONFIGURED', 'Отправка почты не настроена.');
   const code = String(randomInt(100000, 1_000_000));
   sending.add(key);
-  mailHistory.set(email, [...history, now]);
+  mailHistory.set(email, [...history.slice(-4), now]);
   try {
     await mailer.send(email, purpose, code);
   } catch {
@@ -570,6 +584,7 @@ function startLocalContentServer() {
   const server = createServer(async (req, res) => {
     try {
       const path = new URL(req.url, 'http://127.0.0.1').pathname;
+      if (webAdmin && localTools.serveAdmin(req, res, path)) return;
       const match = /^\/admin\/api\/(posts|sessions)(?:\/([A-Za-z0-9_-]{1,128}))?\/?$/.exec(path);
       if (!match) fail(404, 'NOT_FOUND', 'Метод не найден.');
       await handleLocalContent(req, res, match[1], match[2]);
@@ -577,7 +592,8 @@ function startLocalContentServer() {
       sendError(res, error);
     }
   });
-  server.listen(Number(process.env.SIRIUS_LOCAL_CONTENT_PORT || 8081), '127.0.0.1', () => {
+  const adminHost = webAdmin && process.env.SIRIUS_LOCAL_CONTENT_HOST || '127.0.0.1';
+  server.listen(Number(process.env.SIRIUS_LOCAL_CONTENT_PORT || 8081), adminHost, () => {
     console.log(`Local content admin API listening on http://127.0.0.1:${server.address().port}/admin/api/`);
   });
 }
@@ -686,7 +702,9 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'GET' && path === '/health') return send(res, 200, {
       ok: true, service: 'sirius-api', database: 'sqlite', time: nowIso(),
-      model: recommendations.status(), smtpConfigured: mailer.configured,
+      model: recommendations.status(), smtpConfigured: smtpMailer.configured,
+      ...(demo && { demo: true, mail: 'mailpit' }),
+      ...(!demo && { mail: localInbox ? 'mailpit' : 'smtp', content: remoteContentAdminCode ? 'panel' : localContentToken ? 'local' : 'none' }),
     });
     if (req.method === 'GET' && path === '/api/v1/recommendations') {
       return send(res, 200, recommendations.forUser(getAuth(req).id));
@@ -699,7 +717,7 @@ const server = createServer(async (req, res) => {
       requireAdmission(email);
       if (db.prepare("SELECT 1 FROM users WHERE email=? AND account_status='active'").get(email)) fail(409, 'ACCOUNT_EXISTS', 'Аккаунт с таким адресом уже существует. Войдите или восстановите пароль.');
       await createChallenge(email, 'verify', hashPassword(password));
-      return send(res, 200, { message: 'Код подтверждения отправлен на почту.' });
+      return send(res, 200, { message: localInbox ? 'Код подтверждения в Mailpit на компьютере.' : 'Код подтверждения отправлен на почту.' });
     }
     if (req.method === 'POST' && path === '/api/v1/auth/resend-code') {
       const body = await readJson(req); const email = normalizeEmail(body.email); validateEmail(email);

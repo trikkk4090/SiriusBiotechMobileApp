@@ -4,9 +4,45 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
 import json
 import os
+import re
 import smtplib
+import socket
 import ssl
 import sys
+
+
+class GmailUplink(smtplib.SMTP_SSL):
+    """Docker Desktop forwards the TCP stream. TLS still terminates at Gmail."""
+
+    def _get_socket(self, host, port, timeout):
+        with socket.create_connection(("host.docker.internal", 14650), timeout) as stream:
+            return self.context.wrap_socket(stream, server_hostname=host)
+
+
+def smtp_ssl(host, port, context):
+    if (os.environ.get("SMTP_GMAIL_UPLINK") != "true"
+            or host.lower() != "smtp.gmail.com" or port != 465):
+        return smtplib.SMTP_SSL(host, port, timeout=10, context=context)
+
+    # Try other routes only before authentication. Never replay a submitted message.
+    for connect in (GmailUplink, smtplib.SMTP_SSL):
+        try:
+            client = connect(host, port, timeout=5, context=context)
+        except smtplib.SMTPResponseException:
+            raise
+        except OSError:
+            continue
+        client.sock.settimeout(10)
+        return client
+
+    client = smtplib.SMTP(host, 587, timeout=5)
+    try:
+        client.starttls(context=context)
+        client.sock.settimeout(10)
+        return client
+    except Exception:
+        client.close()
+        raise
 
 
 def send_mail(recipient, purpose, code=None):
@@ -39,7 +75,7 @@ def send_mail(recipient, purpose, code=None):
 
     context = ssl.create_default_context()
     if security == "ssl":
-        client = smtplib.SMTP_SSL(host, port, timeout=10, context=context)
+        client = smtp_ssl(host, port, context)
     else:
         client = smtplib.SMTP(host, port, timeout=10)
     try:
@@ -56,9 +92,25 @@ def send_mail(recipient, purpose, code=None):
             client.close()
 
 
+def delivery_error(exc):
+    """Return only the failure type and numeric SMTP status, never message text."""
+    status = getattr(exc, "smtp_code", None)
+    detail = getattr(exc, "smtp_error", b"")
+    if isinstance(exc, smtplib.SMTPRecipientsRefused) and exc.recipients:
+        status, detail = next(iter(exc.recipients.values()))
+    result = type(exc).__name__
+    if isinstance(status, int) and 400 <= status <= 599:
+        result += f" {status}"
+        if isinstance(detail, bytes):
+            match = re.match(rb"[45]\.\d{1,3}\.\d{1,3}\b", detail)
+            if match:
+                result += " " + match.group().decode("ascii")
+    return result
+
+
 if __name__ == "__main__":
     try:
         send_mail(**json.load(sys.stdin))
     except Exception as exc:
-        print(type(exc).__name__, getattr(exc, "smtp_code", ""), file=sys.stderr)
+        print(delivery_error(exc), file=sys.stderr)
         sys.exit(1)

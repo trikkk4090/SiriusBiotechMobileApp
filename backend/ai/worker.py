@@ -1,6 +1,5 @@
 """Read batches of public profile text from the API process. No network or DB."""
 import json
-import os
 import sys
 
 import torch
@@ -15,7 +14,7 @@ def profile_text(text):
 
 def main():
     torch.set_num_threads(min(4, torch.get_num_threads()))
-    model = Predictor(os.environ.get("SIRIUS_AI_MODEL_DIR"))
+    model = Predictor()
     clusters = model.clusters
     print(json.dumps({"ready": True}))
     for line in sys.stdin:

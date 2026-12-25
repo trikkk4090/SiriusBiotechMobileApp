@@ -1,0 +1,11 @@
+**
+!Dockerfile
+!*.mjs
+*.test.mjs
+!fixtures/
+!fixtures/recommendation-profiles.json
+!demo/
+!demo/*.mjs
+!demo/*.html
+!demo/*.css
+!demo/*.js

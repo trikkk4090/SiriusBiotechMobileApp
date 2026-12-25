@@ -1,0 +1,43 @@
+name: sirius-expert
+services:
+  api:
+    build: ./backend
+    init: true
+    restart: unless-stopped
+    depends_on:
+      mailpit:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      SIRIUS_DEMO: "true"
+      SIRIUS_DB_PATH: /app/data/expert.sqlite
+      SIRIUS_LOCAL_CONTENT_TOKEN: ${SIRIUS_DEMO_ADMIN_KEY:-sirius-demo}
+      SIRIUS_LOCAL_CONTENT_HOST: 0.0.0.0
+      HOST: 0.0.0.0
+      PORT: "8080"
+      SIRIUS_LOCAL_CONTENT_PORT: "8081"
+    volumes:
+      - stand-data:/app/data
+    ports:
+      - "${SIRIUS_API_BIND:-0.0.0.0}:${SIRIUS_API_PORT:-18080}:8080"
+      - "127.0.0.1:${SIRIUS_ADMIN_PORT:-8081}:8081"
+    healthcheck:
+      test: ["CMD", "node", "demo/health.mjs"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+  mailpit:
+    image: axllent/mailpit:v1.35.1
+    restart: unless-stopped
+    environment:
+      MP_MAX_MESSAGES: "100"
+    ports:
+      - "127.0.0.1:${SIRIUS_MAIL_PORT:-8025}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  stand-data:

@@ -95,9 +95,7 @@ internal class VenueOfflineNavigation private constructor(
             if (segments.last().second.lastOrNull() != node.point) segments.last().second += node.point
         }
         return VenueRoute(segments.map { (floor, points) -> VenueRouteSegment(floor, points) },
-            distance, distance / 1.2, "Офлайн", transitions = segments.zipWithNext { a, b ->
-                VenueRouteTransition(a.first, b.first, "Лифт")
-            })
+            distance, distance / 1.2, "Офлайн · до подхода")
     }
 
     private fun start(origin: VenueRoutePoint): WalkStart? {
@@ -130,7 +128,7 @@ internal class VenueOfflineNavigation private constructor(
 
     companion object {
         fun load(assets: AssetManager): VenueOfflineNavigation =
-            assets.open("venue/demo-navigation.json").bufferedReader().use { parse(JSONObject(it.readText())) }
+            assets.open("venue/navigation.json").bufferedReader().use { parse(JSONObject(it.readText())) }
 
         internal fun parse(json: JSONObject): VenueOfflineNavigation {
             val config = json.optJSONObject("floors") ?: JSONObject()

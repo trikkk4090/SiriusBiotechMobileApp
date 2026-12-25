@@ -15,7 +15,10 @@ function sendMail(recipient, purpose, code) {
       clearTimeout(timer);
       if (status === 0) return resolve();
       const safe = diagnostic.trim();
-      reject(new Error(/^\w+( \d{3})?$/.test(safe) ? safe : 'SMTP delivery failed'));
+      const reason = /^[A-Za-z]+(?: [45]\d{2}(?: [45]\.\d{1,3}\.\d{1,3})?)?$/.test(safe)
+        ? safe : child.killed ? 'WorkerTimeout' : 'WorkerFailed';
+      console.warn('SMTP delivery failed:', reason);
+      reject(new Error(reason));
     });
     child.stdin.end(JSON.stringify({ recipient, purpose, code }));
   });

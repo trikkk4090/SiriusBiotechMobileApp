@@ -1,6 +1,5 @@
 """Compare the model's output on the public demo fixtures, without opening the user DB."""
 import json
-import os
 from pathlib import Path
 
 import torch
@@ -26,7 +25,7 @@ def main():
     inputs["typos_only"] = "Хачу научится програмираванию на Python и играт на гитаре"
     inputs["correct_spelling"] = "Хочу научиться программированию на Python и играть на гитаре"
     torch.set_num_threads(min(4, torch.get_num_threads()))
-    model = Predictor(os.environ.get("SIRIUS_AI_MODEL_DIR"))
+    model = Predictor()
     for key, result in zip(inputs, model.predict_many(inputs.values())):
         print(key, json.dumps({item["tag"]: item["score"] for item in result}, ensure_ascii=False))
 

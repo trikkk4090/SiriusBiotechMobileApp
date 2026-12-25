@@ -18,4 +18,4 @@ internal interface VenueNavigation {
     fun route(request: VenueRouteRequest): VenueRoute?
 }
 
-internal fun loadVenueNavigation(assets: AssetManager): VenueNavigation = VenueOfflineNavigation.load(assets)
+internal fun loadVenueNavigation(assets: AssetManager): VenueNavigation = SbsVenueNavigation(assets)

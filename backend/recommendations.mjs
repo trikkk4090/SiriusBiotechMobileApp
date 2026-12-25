@@ -71,10 +71,7 @@ export function createRecommendations(db, onChange = () => {}) {
 
   function start() {
     state = 'loading';
-    worker = runPython('ai/worker.py', {
-      HF_HUB_OFFLINE: '1', TOKENIZERS_PARALLELISM: 'false',
-      SIRIUS_AI_MODEL_DIR: process.env.SIRIUS_AI_MODEL_DIR || '',
-    });
+    worker = runPython('ai/worker.py', { HF_HUB_OFFLINE: '1', TOKENIZERS_PARALLELISM: 'false' });
     timer = setTimeout(() => worker.kill(), 120000);
     worker.stderr.resume();
     worker.on('error', () => worker.kill());

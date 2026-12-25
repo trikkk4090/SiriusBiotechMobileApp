@@ -1,0 +1,28 @@
+FROM node:24-bookworm-slim AS node
+FROM python:3.13-slim-bookworm
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/lib/*-linux-gnu/libstdc++.so.6* /usr/local/lib/
+RUN ldconfig && node --version
+WORKDIR /app
+ENV PIP_DEFAULT_TIMEOUT=150 PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
+COPY ai/requirements.txt ai/requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.11.0
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r ai/requirements.txt && pip check && python -c "import torch; assert not torch.version.cuda"
+RUN useradd --create-home --uid 10001 sirius && mkdir data && chown sirius:sirius data
+COPY ai/model/tokenizer/ ai/model/tokenizer/
+COPY ai/model/encoder_config/ ai/model/encoder_config/
+COPY ai/SHA256SUMS ai/
+RUN --mount=type=bind,source=ai/model,target=/weights \
+    cd ai && cat /weights/best.safetensors.part-* > model/best.safetensors && \
+    grep '  model/' SHA256SUMS | tr -d '\r' | sha256sum -c -
+COPY ai/sirius/ ai/sirius/
+COPY ai/worker.py ai/config.json ai/LICENSE-APACHE-2.0.txt ai/NOTICE.txt ai/
+COPY *.mjs mail.py ./
+COPY demo/ demo/
+COPY main/ main/
+ENV SIRIUS_PYTHON=/usr/local/bin/python SIRIUS_AI=true
+USER sirius
+EXPOSE 8080 8081
+CMD ["node", "main/start.mjs"]

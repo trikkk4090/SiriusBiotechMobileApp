@@ -34,23 +34,26 @@ node_modules/
 
 # Non-public input data and distributable builds
 /ProjectTemp/
-/tools/import_venue_rooms.py
-/vendor/sbs-navigator/
-/app/src/sbs/
-/app/src/main/assets/venue/*
-!/app/src/main/assets/venue/demo-navigation.json
-!/app/src/main/assets/venue/demo-details-1.json
-!/app/src/main/assets/venue/demo-details-2.json
+/server-config/server.env
+*.tar
+*.zip
 *.dwg
 *.dxf
-*.u16
 *.apk
+!/Sirius-Biotech.apk
+!/Sirius-Expert.apk
 *.aab
 
 # Server-local credentials, Python environment and model checkpoint
 *.dpapi
 .venv/
 *.safetensors
+*.safetensors.tmp
 *.pt
 *.pth
 *.log
+
+# Participant exports are never part of a public build.
+*.jsonl
+*.csv
+*.xlsx

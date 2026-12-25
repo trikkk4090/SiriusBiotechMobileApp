@@ -54,7 +54,7 @@ internal fun VenueMapButton(token: String) {
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text("Карта площадки", color = Ink, fontWeight = FontWeight.Bold)
-                Text("Найдите аудитории и ориентиры", color = Ink, style = MaterialTheme.typography.bodySmall)
+                Text("Найдите залы и ориентиры ГМЦ", color = Ink, style = MaterialTheme.typography.bodySmall)
             }
             Icon(Icons.Default.ChevronRight, contentDescription = null, tint = Teal)
         }
@@ -218,7 +218,7 @@ private fun VenueMapDialog(token: String, onDismiss: () -> Unit) {
             Column {
                 Text("Карта площадки", color = Ink, style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold)
-                Text("Демонстрационная схема", color = MapSecondaryText, style = MaterialTheme.typography.bodySmall)
+                Text("Главный медиацентр", color = MapSecondaryText, style = MaterialTheme.typography.bodySmall)
             }
         }
         Surface(
@@ -442,7 +442,7 @@ private fun RouteCard(
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("Маршрут по площадке", color = Ink, style = MaterialTheme.typography.titleMedium)
+            Text("Маршрут по ГМЦ", color = Ink, style = MaterialTheme.typography.titleMedium)
             Text(
                 "${request.from.label} → ${request.to.label}",
                 color = Ink, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
@@ -475,7 +475,7 @@ private fun RouteCard(
 private fun placeSubtitle(level: Int, place: VenuePlace): String {
     val detail = when {
         place.position == null -> "Без отметки на схеме"
-        place.fromDrawing -> "По схеме площадки"
+        place.fromDrawing -> "По плану ГМЦ"
         else -> place.category.label
     }
     return "$level-й этаж · $detail"
@@ -644,3 +644,4 @@ private fun roomSearchKey(value: String): String =
             val index = "abcekmoptyx".indexOf(char)
             if (index >= 0) "авсекмортух"[index] else char
         }.joinToString("")
+

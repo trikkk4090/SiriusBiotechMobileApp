@@ -159,14 +159,50 @@ private object SessionStore {
 }
 
 internal object AccountApi {
-    private val baseUrl get() = BuildConfig.API_BASE_URL.trimEnd('/') + "/"
+    val canSelectServer = BuildConfig.BUILD_TYPE == "debug" || BuildConfig.BUILD_TYPE == "expert"
+    val defaultPort = if (BuildConfig.BUILD_TYPE == "expert") 18080 else 8080
+    @Volatile private var serverUrl = BuildConfig.API_BASE_URL
+    private val baseUrl get() = serverUrl.trimEnd('/') + "/"
+
+    fun loadServer(context: Context) {
+        if (canSelectServer) {
+            serverUrl = context.getSharedPreferences("stand", Context.MODE_PRIVATE)
+                .getString("url", null) ?: BuildConfig.API_BASE_URL
+        }
+    }
+
+    fun standAddress() = URL(baseUrl).authority
+
+    suspend fun selectStand(context: Context, input: String) {
+        check(canSelectServer)
+        val address = input.trim().removePrefix("http://").trimEnd('/')
+        val host = address.substringBefore(':')
+        val port = address.substringAfter(':', defaultPort.toString()).toIntOrNull()
+        require(android.util.Patterns.IP_ADDRESS.matcher(host).matches() && port != null && port in 1..65535) {
+            "Введите IPv4 компьютера, например 192.168.1.10 или 192.168.1.10:$defaultPort."
+        }
+        val url = "http://$host:$port/"
+        val health = request("health", endpoint = url)
+        require(health.optBoolean("ok") && health.optString("service") == "sirius-api") {
+            "По этому адресу нет сервера Sirius."
+        }
+        require(health.optBoolean("demo") == (BuildConfig.BUILD_TYPE == "expert")) {
+            "Выбран другой тип сервера. Проверьте порт. Основной сервер — 8080, демостенд — 18080."
+        }
+        if (url != serverUrl) {
+            SessionStore.clear(context)
+            context.getSharedPreferences("stand", Context.MODE_PRIVATE).edit().putString("url", url).apply()
+            serverUrl = url
+        }
+    }
 
     private suspend fun request(
         path: String, method: String = "GET", body: JSONObject? = null, token: String? = null,
         responseTimeout: Int = 8_000,
         upload: ChatUpload? = null,
+        endpoint: String = baseUrl,
     ): JSONObject = withContext(Dispatchers.IO) {
-        val connection = (URL(baseUrl + path.trimStart('/')).openConnection() as HttpURLConnection).apply {
+        val connection = (URL(endpoint + path.trimStart('/')).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 8_000
             readTimeout = responseTimeout
@@ -553,7 +589,10 @@ fun AccountRoot() {
     var editingProfile by remember { mutableStateOf(false) }
     var connectionError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
-        try { account = AccountApi.restore(context) }
+        try {
+            AccountApi.loadServer(context)
+            account = AccountApi.restore(context)
+        }
         catch (error: CancellationException) { throw error }
         catch (_: Exception) { connectionError = CONNECTION_ERROR }
         finally { loading = false }
@@ -620,6 +659,7 @@ fun AccountRoot() {
     var busy by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
     val requestInProgress = busy || refreshing
+    var editingServer by remember { mutableStateOf(false) }
     val pullState = rememberPullToRefreshState()
     val registerMode = mode == "register"
     val codeMode = mode == "verify" || mode == "reset-confirm"
@@ -677,6 +717,46 @@ fun AccountRoot() {
             Text("SIRIUS BIOTECH", Modifier.padding(top = 14.dp), color = Teal, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
             Text(when (mode) { "verify" -> "Подтвердите почту"; "reset-email", "reset-confirm" -> "Восстановление пароля"; "register" -> "Создать аккаунт"; else -> "С возвращением" }, Modifier.padding(top = 8.dp), color = Ink, fontSize = 25.sp, fontWeight = FontWeight.Bold)
             Text(when (mode) { "verify" -> "Введите код, отправленный на $email"; "reset-email", "reset-confirm" -> "Восстановим доступ к вашему аккаунту"; "register" -> "Зарегистрируйтесь для участия в саммите"; else -> "Войдите, чтобы продолжить знакомство" }, Modifier.padding(top = 6.dp, bottom = 22.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 13.sp)
+            if (AccountApi.canSelectServer && !codeMode) {
+                var address by remember { mutableStateOf(AccountApi.standAddress()) }
+                if (editingServer) {
+                    OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("IPv4 компьютера · порт " + AccountApi.defaultPort) }, enabled = !requestInProgress)
+                    TextButton(enabled = !requestInProgress, onClick = { address = "10.0.2.2:" + AccountApi.defaultPort }) {
+                        Text("Подставить адрес для эмулятора")
+                    }
+                    Row {
+                        TextButton(enabled = !requestInProgress, onClick = {
+                            address = AccountApi.standAddress()
+                            editingServer = false
+                        }) { Text("Отмена") }
+                        Button(enabled = !requestInProgress, onClick = {
+                            perform {
+                                AccountApi.selectStand(context, address)
+                                editingServer = false
+                                connectionAvailable = true
+                                connectionMessage = "Сервер доступен."
+                            }
+                        }) { Text("Подключить") }
+                    }
+                } else {
+                    TextButton(enabled = !requestInProgress, onClick = { editingServer = true }) {
+                        Text("Сервер · " + AccountApi.standAddress() + "   Изменить")
+                    }
+                    if (BuildConfig.BUILD_TYPE == "expert" && mode == "login") {
+                        Row {
+                            for ((key, name) in listOf("lisa" to "Лиза", "pavel" to "Павел")) {
+                                TextButton(enabled = !requestInProgress, onClick = {
+                                    email = "$key@example.test"
+                                    password = "SiriusDemo2026"
+                                }) { Text("Демо · $name") }
+                            }
+                        }
+                    }
+                }
+                if (BuildConfig.BUILD_TYPE == "expert") Text("Используйте тестовые данные. Коды приходят в Mailpit на компьютере.",
+                    Modifier.padding(bottom = 12.dp), color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center)
+            }
             if (mode == "login" || mode == "register" || mode == "reset-email") {
                 OutlinedTextField(email, { email = it }, Modifier.fillMaxWidth(), label = { Text("Электронная почта") }, leadingIcon = { Icon(Icons.Default.MailOutline, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email))
                 if (mode == "login" || mode == "register") {
@@ -686,7 +766,7 @@ fun AccountRoot() {
                 }
             }
             if (codeMode) {
-                Text("Если письма нет во входящих, проверьте папку «Спам».", Modifier.padding(bottom = 10.dp), color = Muted, fontSize = 12.sp)
+                Text(if (BuildConfig.BUILD_TYPE == "expert") "Откройте на компьютере http://localhost:8025 и найдите письмо для своего адреса." else "Если письма нет во входящих, проверьте папку «Спам».", Modifier.padding(bottom = 10.dp), color = Muted, fontSize = 12.sp)
                 OutlinedTextField(code, { code = it.take(6) }, Modifier.fillMaxWidth(), label = { Text("Код из письма") }, leadingIcon = { Icon(Icons.Default.MailOutline, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 if (mode == "reset-confirm") { Spacer(Modifier.height(10.dp)); OutlinedTextField(newPassword, { newPassword = it }, Modifier.fillMaxWidth(), label = { Text("Новый пароль · от 12 символов") }, leadingIcon = { Icon(Icons.Default.Lock, null) }, trailingIcon = { IconButton(onClick = { newPasswordVisible = !newPasswordVisible }) { Icon(if (newPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, if (newPasswordVisible) "Скрыть пароль" else "Показать пароль") } }, singleLine = true, shape = RoundedCornerShape(14.dp), visualTransformation = if (newPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)) }
             }
@@ -707,7 +787,7 @@ fun AccountRoot() {
                     "reset-confirm" -> if (newPassword.length < 12) info = "Новый пароль должен содержать не менее 12 символов." else perform { AccountApi.confirmReset(email.trim(), code, newPassword); info = "Пароль изменён. Теперь войдите с новым паролем."; password = ""; mode = "login" }
                     else -> perform { val result = AccountApi.login(email.trim(), password); SessionStore.save(context, result); onAuthenticated(result) }
                 }
-            }, Modifier.fillMaxWidth().height(52.dp), enabled = !requestInProgress, shape = RoundedCornerShape(14.dp)) {
+            }, Modifier.fillMaxWidth().height(52.dp), enabled = !requestInProgress && !editingServer, shape = RoundedCornerShape(14.dp)) {
                 if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
                 else Text(when (mode) { "register" -> "Отправить код подтверждения"; "verify" -> "Подтвердить почту"; "reset-email" -> "Отправить код"; "reset-confirm" -> "Сохранить новый пароль"; else -> "Войти" }, fontWeight = FontWeight.SemiBold)
             }

@@ -2,3 +2,10 @@
 /backend/ai/model/** -text whitespace=cr-at-eol
 /backend/ai/model/tokenizer/vocab.txt -diff
 /backend/ai/model/tokenizer/tokenizer.json -diff
+
+*.u16 binary
+*.apk binary
+*.part-* binary
+*.sh text eol=lf
+gradlew text eol=lf
+/backend/ai/** -text

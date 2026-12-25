@@ -1,5 +1,7 @@
 """Shared inference code. All model files are read locally."""
 import json
+import hashlib
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 
 import torch
@@ -12,7 +14,27 @@ from transformers import AutoConfig, AutoModel
 def default_checkpoint():
     root = Path(__file__).resolve().parents[1]
     cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
-    return root / cfg["output_dir"]
+    directory = root / cfg["output_dir"]
+    target = directory / "best.safetensors"
+    if not target.is_file():
+        expected = next(line.split()[0] for line in (root / "SHA256SUMS").read_text().splitlines()
+                        if line.endswith("  model/best.safetensors"))
+        digest = hashlib.sha256()
+        with NamedTemporaryFile(dir=directory, suffix=".safetensors.tmp", delete=False) as output:
+            temp = Path(output.name)
+        try:
+            with temp.open("wb") as output:
+                for part in sorted(directory.glob("best.safetensors.part-*")):
+                    with part.open("rb") as source:
+                        while chunk := source.read(1024 * 1024):
+                            digest.update(chunk)
+                            output.write(chunk)
+            if digest.hexdigest() != expected:
+                raise ValueError("Incomplete or corrupt SiriusAI weights. Extract the entire project.")
+            temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
+    return directory
 
 
 def resolve_device(name="auto"):

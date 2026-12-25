@@ -1,6 +1,7 @@
 package ru.sirius.biotech
 
 import android.content.res.AssetManager
+import android.graphics.BitmapFactory
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Accessible
 import androidx.compose.material.icons.filled.Elevator
@@ -9,6 +10,7 @@ import androidx.compose.material.icons.filled.MeetingRoom
 import androidx.compose.material.icons.filled.Wc
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import org.json.JSONObject
 
 internal data class VenueDetails(
@@ -25,6 +27,11 @@ internal data class VenueDetails(
 
         fun load(assets: AssetManager, floor: VenueFloor): VenueDetails {
             val markers = loadPlaces(assets, floor)
+            val plan = assets.open("venue/sbs-floor-${floor.level}.png").use { BitmapFactory.decodeStream(it) }
+            if (plan != null) {
+                plan.prepareToDraw()
+                return VenueDetails(markers, FloatArray(0), plan.asImageBitmap())
+            }
             val segments = readDrawing(assets, floor).getJSONArray("walls")
             val walls = FloatArray(segments.length() * 4)
             for (index in 0 until segments.length()) {
@@ -35,7 +42,7 @@ internal data class VenueDetails(
         }
 
         private fun readDrawing(assets: AssetManager, floor: VenueFloor): JSONObject =
-            assets.open("venue/demo-details-${floor.level}.json").bufferedReader().use { JSONObject(it.readText()) }
+            assets.open("venue/details-${floor.level}.json").bufferedReader().use { JSONObject(it.readText()) }
 
         private fun readPlaces(json: JSONObject, floor: VenueFloor): List<VenuePlace> {
             val places = json.getJSONArray("places")

@@ -88,8 +88,7 @@ for (const ai of [false, true]) {
     skip: ai && process.env.TEST_SIRIUS_AI !== 'true', timeout: 120000,
   }, async t => {
     const { url, path } = await startBackend(t, null, {
-      SIRIUS_AI: String(ai), SIRIUS_PYTHON: process.env.SIRIUS_PYTHON,
-      SIRIUS_AI_MODEL_DIR: process.env.SIRIUS_AI_MODEL_DIR, SystemRoot: process.env.SystemRoot, PATH: process.env.PATH,
+      SIRIUS_AI: String(ai), SystemRoot: process.env.SystemRoot, PATH: process.env.PATH,
       USERPROFILE: process.env.USERPROFILE, TEMP: process.env.TEMP, HOME: process.env.HOME,
     });
     const db = new DatabaseSync(path);
