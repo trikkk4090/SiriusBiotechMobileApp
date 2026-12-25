@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fork} from 'node:child_process';
 import {once} from 'node:events';
+import {readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {pool,one,query} from './database.mjs';
 import {expire} from './meetings.mjs';
@@ -156,8 +157,32 @@ test('PostgreSQL accounts, concurrent booking, chat, policy and admissions',asyn
   await api(u.token,'users/me/delete',{code:codes[u.email]});
   assert.equal((await api(v.token,'chats/changes')).messages[0].peer.fullName,'Удалённый пользователь');
   await expire();
+  // Synthetic solid-colour JPEGs. MPF holds the main image and a smaller grayscale image.
+  const fixture=file=>readFileSync(new URL('../fixtures/'+file,import.meta.url));
+  const jpeg=fixture('avatar.jpg');
+  const mpf=fixture('avatar-mpf.jpg');
+  const photo=data=>({avatarMimeType:'image/jpeg',avatarBase64:data.toString('base64')});
+  const save=(fields,status=200)=>api(v.token,'users/me/profile',{...profile,...fields},status,'PUT');
+  assert.equal((await save(photo(jpeg))).user.profile.avatarBase64,photo(jpeg).avatarBase64);
+  assert.equal((await save(photo(mpf))).user.profile.avatarBase64,photo(mpf).avatarBase64);
   await api(admin,'admin/api/forum',{policy:'Новые условия'});
   await api(v.token,'meetings',null,403);
-  assert.equal((await api(v.token,'users/me')).user.consentRequired,true);
+  const current=(await api(v.token,'users/me')).user;
+  assert.equal(current.consentRequired,true);
   assert.equal((await one('SELECT count(*) n FROM active_profiles')).n,'0');
+
+  // Old Android clients send the saved JPEG again on consent. New ones omit it on text edits.
+  const accepted=await save({...photo(mpf),acceptedVersion:current.policyVersion});
+  assert.equal(accepted.user.profileComplete,true);
+  const edited=await save({about:'Новый текст'});
+  assert.equal(edited.user.profile.about,'Новый текст');
+  assert.equal(edited.user.profile.avatarBase64,photo(mpf).avatarBase64);
+  const broken=Buffer.from(mpf);
+  const second=broken.indexOf(Buffer.from([0xff,0xd8]),2);
+  assert.ok(second>0);
+  broken.fill(0,second+2,broken.length-2);
+  const rejected=await save(photo(broken),415);
+  assert.equal(rejected.error.code,'INVALID_AVATAR');
+  assert.equal((await api(v.token,'users/me')).user.profile.avatarBase64,photo(mpf).avatarBase64);
+  assert.equal((await save({avatarBase64:null})).user.profile.avatarBase64,null);
 });

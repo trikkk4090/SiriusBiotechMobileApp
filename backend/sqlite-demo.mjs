@@ -1,5 +1,5 @@
 import { productionStorage, applyDeletions, logDeletion, dailyBackups } from './storage.mjs';
-import { mediaLimit, validateMedia, checkQuota } from './media.mjs';
+import { mediaLimit, validateAvatar, validateMedia, checkQuota } from './media.mjs';
 import { createAdmission } from './admission.mjs';
 import { createLimits } from './limits.mjs';
 import { createServer } from 'node:http';
@@ -1060,7 +1060,7 @@ const server = createServer(async (req, res) => {
       if (req.method === 'GET' && path === '/api/v1/users/me') return send(res, 200, { user: bundle(db.prepare('SELECT * FROM users WHERE id=?').get(auth.id)) });
       if (req.method === 'PUT' && path === '/api/v1/users/me/profile') {
         const profile = readProfile(await readJson(req, 768 * 1024)); const now = nowIso();
-        if (profile.avatarData) await validateMedia(profile.avatarData, 'image/jpeg', fail);
+        if (profile.avatarData) await validateAvatar(profile.avatarData, fail);
         getAuth(req, { requireProfile: false });
         const existing = db.prepare('SELECT avatar_data,avatar_mime_type FROM profiles WHERE user_id=?').get(auth.id);
         const avatarData = profile.avatarSpecified ? profile.avatarData : existing?.avatar_data ?? null;

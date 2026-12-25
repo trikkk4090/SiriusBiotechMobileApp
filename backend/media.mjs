@@ -22,6 +22,13 @@ export function enforceQuota(used, size, fail) {
 }
 
 let running = 0;
+export function validateAvatar(content, fail) {
+  return validateMedia(content, 'image/jpeg', (status, code, message) => {
+    if (code === 'INVALID_MEDIA') fail(status, 'INVALID_AVATAR', 'Не удалось прочитать фото профиля. Выберите другое фото или удалите его.');
+    else fail(status, code, message);
+  });
+}
+
 export async function validateMedia(content, mime, fail) {
   if (running >= 4) fail(503, 'MEDIA_BUSY', 'Повторите отправку позже.');
   running++;
@@ -36,7 +43,7 @@ export async function validateMedia(content, mime, fail) {
       child.once('close', code => { clearTimeout(timer); resolve(code); });
       child.stdin.end(content);
     });
-    if (status === 2 || status === null) fail(415, 'INVALID_MEDIA', 'Неверный формат или повреждённый файл.');
+    if (status === 2) fail(415, 'INVALID_MEDIA', 'Неверный формат или повреждённый файл.');
     if (status !== 0) fail(503, 'MEDIA_UNAVAILABLE', 'Проверка вложений недоступна.');
   } finally {
     running--;

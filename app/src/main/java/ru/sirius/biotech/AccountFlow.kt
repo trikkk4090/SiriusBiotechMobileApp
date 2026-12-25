@@ -536,8 +536,12 @@ internal object AccountApi {
     suspend fun saveProfile(account: AccountSession, fullName: String, organization: String, position: String, category: String, interests: List<String>, about: String, phone: String, avatarBytes: ByteArray?, draft: Boolean = false): AccountSession = withContext(Dispatchers.Default) {
         val body = JSONObject().put("fullName", fullName).put("organization", organization).put("positionStatus", position)
             .put("category", category).put("interests", JSONArray(interests)).put("about", about).put("phone", phone)
-            .put("avatarBase64", avatarBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: JSONObject.NULL)
-            .put("avatarMimeType", "image/jpeg").put("acceptedVersion", account.policyVersion)
+            .put("acceptedVersion", account.policyVersion)
+        // Omitting the field keeps the stored photo. Only an explicit removal sends null.
+        if (!draft && !avatarBytes.contentEquals(account.avatarBytes)) {
+            body.put("avatarBase64", avatarBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: JSONObject.NULL)
+            if (avatarBytes != null) body.put("avatarMimeType", "image/jpeg")
+        }
         sessionFrom(request(if (draft) "api/v1/users/me/draft" else "api/v1/users/me/profile", "PUT", body, account.token).put("token", account.token))
     }
     suspend fun saveVisibility(token: String, email: ContactVisibility, phone: ContactVisibility) {
@@ -571,7 +575,10 @@ private fun compressAvatar(context: Context, uri: Uri): ByteArray {
     var quality = 88
     do {
         output.reset()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, output)
+        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, output)) {
+            bitmap.recycle()
+            throw IllegalArgumentException("Не удалось сжать фото. Выберите другое изображение.")
+        }
         quality -= 8
     } while (output.size() > 512 * 1024 && quality >= 48)
     bitmap.recycle()
@@ -927,8 +934,10 @@ fun AccountRoot() {
     var accepted by remember(account.policyVersion) { mutableStateOf(!account.consentRequired) }
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) scope.launch {
+            busy = true
             try { avatarBytes = withContext(Dispatchers.IO) { compressAvatar(context, uri) }; error = null }
             catch (e: Exception) { error = e.message ?: "Не удалось загрузить фото." }
+            finally { busy = false }
         }
     }
     Column(Modifier.fillMaxSize().background(Canvas).safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 20.dp)) {
@@ -939,8 +948,8 @@ fun AccountRoot() {
             Column(Modifier.padding(start = 14.dp).weight(1f)) {
                 Text("Фото профиля", color = Ink, fontWeight = FontWeight.SemiBold)
                 Text("JPEG, до 512 КБ", color = Muted, fontSize = 11.sp)
-                TextButton(onClick = { avatarPicker.launch("image/*") }) { Icon(Icons.Default.AddAPhoto, null); Spacer(Modifier.width(6.dp)); Text(if (avatarBytes == null) "Выбрать фото" else "Изменить фото") }
-                if (avatarBytes != null) TextButton(onClick = { avatarBytes = null }) { Icon(Icons.Default.DeleteOutline, null); Spacer(Modifier.width(6.dp)); Text("Удалить фото") }
+                TextButton(enabled = !busy, onClick = { avatarPicker.launch("image/*") }) { Icon(Icons.Default.AddAPhoto, null); Spacer(Modifier.width(6.dp)); Text(if (avatarBytes == null) "Выбрать фото" else "Изменить фото") }
+                if (avatarBytes != null) TextButton(enabled = !busy, onClick = { avatarBytes = null; error = null }) { Icon(Icons.Default.DeleteOutline, null); Spacer(Modifier.width(6.dp)); Text("Удалить фото") }
             }
         }
         OutlinedTextField(value = fullName, onValueChange = { fullName = it }, modifier = Modifier.fillMaxWidth(), label = { Text("ФИО *") }, singleLine = true, shape = RoundedCornerShape(13.dp))

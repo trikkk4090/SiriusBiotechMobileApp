@@ -10,7 +10,7 @@ import {routes} from './routes.mjs';
 import {remoteContentAdminCode} from './content.mjs';
 import {startPanel} from './panel.mjs';
 import {createRecommendations} from '../recommendations.mjs';
-import {validateMedia} from '../media.mjs';
+import {validateAvatar} from '../media.mjs';
 import {mailer} from '../mail.mjs';
 
 const env=process.env;
@@ -103,7 +103,7 @@ async function directory(req,res,url,id) {
 async function profile(req,auth,draft) {
   const b=await readJson(req,768*1024);
   const p=draft?null:readProfile(b);
-  if(p?.avatarData)await validateMedia(p.avatarData,'image/jpeg',fail);
+  if(p?.avatarData)await validateAvatar(p.avatarData,fail);
   return transaction(async()=>{
     const settings=await forum(true);
     await one('SELECT id FROM users WHERE id=$1 FOR UPDATE',auth.id);

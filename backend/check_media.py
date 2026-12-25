@@ -37,12 +37,15 @@ def valid(data, mime):
         return False
     if mime.endswith("/webm") and b"\x42\x82\x84webm" not in data[:128]:
         return False
-    options = {"format_whitelist": fmt, "protocol_whitelist": "none", "max_pixels": "20000000"}
+    # Android Ultra HDR JPEGs store the gain map as a second MPF image.
+    formats = (fmt, "jpeg_mpf") if mime == "image/jpeg" else (fmt,)
+    options = {"format_whitelist": ",".join(formats), "protocol_whitelist": "none", "max_pixels": "20000000"}
     with av.open(io.BytesIO(data), options=options) as container:
-        if container.format.name != fmt:
+        if container.format.name not in formats:
             return False
         audio_only = mime.startswith("audio/")
-        if len(container.streams.video) != int(not audio_only) or len(container.streams.audio) > 1:
+        expected_video = 2 if container.format.name == "jpeg_mpf" else int(not audio_only)
+        if len(container.streams.video) != expected_video or len(container.streams.audio) > 1:
             return False
         if not container.streams or len(container.streams) > 2:
             return False
@@ -58,11 +61,12 @@ def valid(data, mime):
             ctx.thread_count = 1
             ctx.options = {"err_detect": "explode", "max_pixels": "20000000"}
         found = set()
-        for frame in container.decode():
-            if frame.is_corrupt:
-                return False
-            found.add("video" if isinstance(frame, av.VideoFrame) else "audio")
-        return found == {stream.type for stream in container.streams}
+        for packet in container.demux():
+            for frame in packet.decode():
+                if frame.is_corrupt:
+                    return False
+                found.add(packet.stream.index)
+        return found == {stream.index for stream in container.streams}
 
 
 if __name__ == "__main__":
