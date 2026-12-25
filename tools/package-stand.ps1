@@ -7,6 +7,7 @@ $files = @(
     'backend/admission.mjs','backend/limits.mjs','backend/media.mjs','backend/check_media.py','backend/storage.mjs',
     'backend/mail.mjs', 'backend/python.mjs', 'backend/recommendations.mjs',
     'backend/meetings.mjs', 'backend/venue-routing.mjs',
+    'backend/program.mjs', 'backend/push.mjs', 'backend/demo/push.mjs',
     'backend/fixtures/recommendation-profiles.json',
     'backend/demo/stand.mjs', 'backend/demo/health.mjs',
     'backend/demo/index.html', 'backend/demo/admin.js', 'backend/demo/admin.css',

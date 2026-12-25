@@ -104,6 +104,19 @@ CREATE TABLE IF NOT EXISTS notices (
   at timestamptz DEFAULT now(), seen boolean DEFAULT false, UNIQUE(user_id,meeting_id,version,action)
 );
 CREATE INDEX IF NOT EXISTS by_recipient ON notices(user_id,id DESC);
+ALTER TABLE notices ADD COLUMN IF NOT EXISTS message_id integer;
+ALTER TABLE notices ADD COLUMN IF NOT EXISTS program_id text;
+ALTER TABLE notices ADD COLUMN IF NOT EXISTS program_start bigint;
+ALTER TABLE notices ADD COLUMN IF NOT EXISTS program_title text;
+CREATE UNIQUE INDEX IF NOT EXISTS notice_message ON notices(message_id) WHERE message_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS notice_program ON notices(user_id,program_id,program_start,action)
+  WHERE program_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS unread_notices ON notices(user_id) WHERE NOT seen;
+ALTER TABLE program_favorites ADD COLUMN IF NOT EXISTS added_ms bigint NOT NULL DEFAULT 0;
+ALTER TABLE program_favorites ADD COLUMN IF NOT EXISTS start_ms bigint;
+ALTER TABLE program_favorites ADD COLUMN IF NOT EXISTS title text;
+ALTER TABLE program_favorites ADD COLUMN IF NOT EXISTS last_minutes integer;
+CREATE INDEX IF NOT EXISTS upcoming_favorites ON program_favorites(start_ms);
 CREATE OR REPLACE FUNCTION record_meeting() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   event_type text := NEW.status;
@@ -167,27 +180,22 @@ CREATE TABLE IF NOT EXISTS push_events (
 CREATE INDEX IF NOT EXISTS push_expiry ON push_events(created_at);
 CREATE OR REPLACE FUNCTION enqueue_push() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
-  target text;
   position_id bigint;
-  kind text;
-  msg integer;
-  notice integer;
 BEGIN
-  IF TG_TABLE_NAME='notices' THEN
-    target:=NEW.user_id;
-    kind:=NEW.action;
-    notice:=NEW.id;
-  ELSE
-    target:=NEW.recipient_id;
-    kind:='message';
-    msg:=NEW.id;
-  END IF;
-  INSERT INTO push_heads(user_id,pos) VALUES(target,1)
+  INSERT INTO push_heads(user_id,pos) VALUES(NEW.user_id,1)
     ON CONFLICT(user_id) DO UPDATE SET pos=push_heads.pos+1 RETURNING pos INTO position_id;
   INSERT INTO push_events(user_id,pos,action,message_id,notice_id)
-    VALUES(target,position_id,kind,msg,notice);
-  PERFORM pg_notify('sirius_changes','push:'||target);
+    VALUES(NEW.user_id,position_id,NEW.action,NEW.message_id,NEW.id);
+  PERFORM pg_notify('sirius_changes','push:'||NEW.user_id);
   RETURN NULL;
 END $$;
 CREATE OR REPLACE TRIGGER meeting_push AFTER INSERT ON notices FOR EACH ROW EXECUTE FUNCTION enqueue_push();
-CREATE OR REPLACE TRIGGER chat_push AFTER INSERT ON chat_messages FOR EACH ROW EXECUTE FUNCTION enqueue_push();
+CREATE OR REPLACE FUNCTION notify_chat_recipient() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  -- A first-time SQLite import restores history, not new messages.
+  IF NOT EXISTS (SELECT 1 FROM migrations WHERE name='initial') THEN RETURN NULL; END IF;
+  INSERT INTO notices(user_id,message_id,action) VALUES(NEW.recipient_id,NEW.id,'message');
+  RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER chat_push AFTER INSERT ON chat_messages FOR EACH ROW
+  WHEN (NEW.deleted_at IS NULL) EXECUTE FUNCTION notify_chat_recipient();

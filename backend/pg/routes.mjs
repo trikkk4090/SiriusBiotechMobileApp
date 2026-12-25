@@ -1,3 +1,4 @@
+import {withSpeakers,startMillis} from '../program.mjs';
 import {statement,query,one,rows as select,transaction,lock} from './database.mjs';
 import {fail,send,digest,iso as nowIso,readBody,readJson} from './http.mjs';
 import {authenticate} from './auth.mjs';
@@ -56,7 +57,7 @@ function chatMessage(row) {
 
 const recordChatChange = id=>query('INSERT INTO chat_changes(message_id) VALUES($1) ON CONFLICT(message_id) DO UPDATE SET revision=excluded.revision',[id]);
 const revision = async id=>(await one('SELECT revision FROM chat_changes WHERE message_id=$1',id)).revision;
-export async function routes(req,res,url,path,auth){
+export async function routes(req,res,url,path,auth,participants){
     const contactRoute = /^\/api\/v1\/participants\/([a-f0-9]{32})\/contacts$/.exec(path);
     if (req.method === 'GET' && contactRoute) {
       const { id } = auth;
@@ -232,9 +233,11 @@ export async function routes(req,res,url,path,auth){
       const kind = path === '/api/v1/news' ? 'posts' : 'sessions';
       const content = await publishedContent(kind, url.searchParams.get('refresh') === '1');
       if (kind === 'posts') return send(res, 200, content);
-      // The panel cache is shared. Only attach bookmarks to this participant's response.
+      // Resolve chat targets per viewer, without changing the shared panel response.
       const { id } = auth;
-      return send(res, 200, { ...content, favoriteSessionIds: await favoriteIds(id) });
+      const blocked = await select('SELECT CASE WHEN owner_id=$1 THEN peer_id ELSE owner_id END AS peer FROM blocks WHERE $1 IN (owner_id,peer_id)',id);
+      const sessions = withSpeakers(content.sessions,await participants(),id,new Set(blocked.map(b=>b.peer)));
+      return send(res, 200, { ...content, sessions, favoriteSessionIds: await favoriteIds(id) });
     }
 
     if (path === '/api/v1/users/me/favorites' && ['PUT', 'DELETE'].includes(req.method)) {
@@ -243,12 +246,13 @@ export async function routes(req,res,url,path,auth){
       if (!sessionId) fail(400, 'INVALID_SESSION_ID', 'Укажите сессию программы.');
       if (req.method === 'PUT') {
         const { sessions } = await publishedContent('sessions');
-        if (!sessions.some(session => session.id === sessionId)) {
+        const session = sessions.find(s => s.id === sessionId);
+        if (!session) {
           fail(404, 'SESSION_NOT_FOUND', 'Сессия недоступна. Обновите программу.');
         }
         await authenticate(req);
-        await statement('INSERT INTO program_favorites(user_id, session_id) VALUES($1,$2) ON CONFLICT DO NOTHING')
-          .run(id, sessionId);
+        await query('INSERT INTO program_favorites(user_id,session_id,added_ms,start_ms,title) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING',
+          [id, sessionId, Date.now(), startMillis(session), session.title]);
       } else {
         await statement('DELETE FROM program_favorites WHERE user_id=$1 AND session_id=$2').run(id, sessionId);
       }

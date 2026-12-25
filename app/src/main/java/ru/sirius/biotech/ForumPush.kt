@@ -26,6 +26,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 
 private const val CONNECTION = "forum_connection"
 private const val MEETINGS = "forum_meetings"
@@ -34,6 +36,7 @@ private const val SERVICE_ID = 1
 internal const val PUSH_DESTINATION = "forum.notifications.destination"
 
 internal object ForumPush {
+    val revision = MutableStateFlow(0L)
     fun prefs(context: Context) = context.getSharedPreferences("forum_alerts", Context.MODE_PRIVATE)
     fun enabled(context: Context) = prefs(context).getBoolean("enabled", false)
     fun permitted(context: Context) = (Build.VERSION.SDK_INT < 33 ||
@@ -128,7 +131,7 @@ internal fun PushSettings() {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Фоновые уведомления", color = Ink)
-            Text("Встречи и новые сообщения", fontSize = 12.sp, color = Muted)
+            Text("Встречи, программа и сообщения", fontSize = 12.sp, color = Muted)
         }
         Switch(checked = active, onCheckedChange = { on ->
             ForumPush.select(context, on)
@@ -147,7 +150,13 @@ class ForumBootReceiver : BroadcastReceiver() {
     }
 }
 
-internal fun pushTitle(action: String): String? = when (action) {
+internal fun programReminder(action: String): String? = when (action) {
+    "program15" -> "Начало через 15 минут"
+    "program5" -> "Начало через 5 минут"
+    else -> null
+}
+
+internal fun pushTitle(action: String, programTitle: String = ""): String? = when (action) {
     "pending" -> "Создана заявка на встречу"
     "confirmed" -> "Встреча подтверждена"
     "counter" -> "Предложено другое время встречи"
@@ -158,6 +167,7 @@ internal fun pushTitle(action: String): String? = when (action) {
     "completed" -> "Встреча завершена"
     "reminder" -> "Встреча скоро начнётся"
     "message" -> "Новое сообщение в чате"
+    "program15", "program5" -> programTitle.trim().ifBlank { programReminder(action) }
     else -> null
 }
 
@@ -168,7 +178,7 @@ class ForumPushService : Service() {
 
     override fun onBind(intent: Intent?) = null
 
-    private fun notification(channel: String, title: String, detail: String): Notification {
+    private fun notification(channel: String, title: String, detail: String, program: Boolean = false): Notification {
         val intent = Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             .putExtra(PUSH_DESTINATION, if (channel == MESSAGES) "chats" else "notices")
@@ -177,6 +187,11 @@ class ForumPushService : Service() {
         return Notification.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_forum_notification)
             .setContentTitle(title).setContentText(detail).setContentIntent(tap)
+            .apply {
+                if (program) {
+                    setStyle(Notification.BigTextStyle().setBigContentTitle(title).bigText(detail))
+                }
+            }
             .setCategory(if (channel == MESSAGES) Notification.CATEGORY_MESSAGE else
                 if (channel == CONNECTION) Notification.CATEGORY_SERVICE else Notification.CATEGORY_EVENT)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
@@ -215,14 +230,17 @@ class ForumPushService : Service() {
                 if (SessionStore.read(this)?.optString("token") != token || !ForumPush.enabled(this)) return
                 val events = batch.getJSONArray("events")
                 val next = batch.getLong("next")
+                if (events.length() > 0) ForumPush.revision.update { it + 1 }
                 for (i in 0 until events.length()) {
                     val event = events.getJSONObject(i)
                     val action = event.getString("action")
-                    val title = pushTitle(action) ?: continue
+                    val title = pushTitle(action, event.optString("programTitle")) ?: continue
+                    val reminder = programReminder(action)?.takeIf { event.optString("programTitle").isNotBlank() }
+                    val detail = reminder ?: "Откройте приложение, чтобы посмотреть подробности"
                     val channel = if (action == "message") MESSAGES else MEETINGS
                     currentCoroutineContext().ensureActive()
                     manager.notify("event-" + event.getLong("id"), 2,
-                        notification(channel, title, "Откройте приложение, чтобы посмотреть подробности"))
+                        notification(channel, title, detail, reminder != null))
                 }
                 if (cursor != next) SessionStore.savePushPosition(this, token, next)
                 cursor = next

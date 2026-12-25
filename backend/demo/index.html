@@ -36,7 +36,10 @@
     <label>Конец<input name="endTime" type="time"></label>
   </div>
   <label>Зал<input name="room" maxlength="120"></label>
-  <label id="speakers">Спикеры через запятую<input name="speakers" maxlength="500"></label>
+  <label id="speakers">Спикеры, по одному в строке
+    <textarea name="speakers" rows="4" maxlength="5000" placeholder="ФИО | Должность | Организация | Роль"></textarea>
+    <small>ФИО | Должность | Организация | Роль. Неизвестные поля можно оставить пустыми.</small>
+  </label>
   <label>Видимость<select name="label"><option value="PUBLISHED">Опубликовано</option><option value="DRAFT">Черновик</option></select></label>
   <p role="alert" id="error"></p>
   <div class="bar"><button type="button" id="delete" class="plain">Удалить</button>

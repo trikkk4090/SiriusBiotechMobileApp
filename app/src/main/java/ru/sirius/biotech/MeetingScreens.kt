@@ -508,41 +508,77 @@ private fun AvailabilityDialog(token: String, close: () -> Unit) {
 }
 
 @Composable
-internal fun NotificationsScreen(token: String, onBack: () -> Unit) {
+internal fun NotificationsScreen(
+    token: String,
+    onBack: () -> Unit,
+    onChat: (ChatPeer) -> Unit,
+    onProgram: (String) -> Unit,
+) {
+    androidx.activity.compose.BackHandler(onBack = onBack)
     var rows by remember(token) { mutableStateOf<List<org.json.JSONObject>?>(null) }
     var error by remember { mutableStateOf("") }
-    LaunchedEffect(token) {
-        if (BuildConfig.BUILD_TYPE == "expert") {
-            rows = emptyList()
-            return@LaunchedEffect
+    val revision by ForumPush.revision.collectAsState()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(token, lifecycle, revision) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                try {
+                    val data = AccountApi.notices(token)
+                    val page = List(data.length()) { data.getJSONObject(it) }
+                    rows = page
+                    error = ""
+                    if (page.any { !it.optBoolean("seen") }) {
+                        AccountApi.markNoticesSeen(token, page.maxOf { it.getLong("id") })
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = e.message ?: "Не удалось загрузить уведомления"
+                }
+                delay(20_000)
+            }
         }
-        try {
-            val data = AccountApi.notices(token)
-            rows = List(data.length()) { data.getJSONObject(it) }
-        } catch (e: Exception) { error = e.message ?: "Не удалось загрузить уведомления" }
     }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Уведомления", Modifier.weight(1f), color = Ink, fontWeight = FontWeight.Bold, fontSize = 20.sp)
             TextButton(onClick = onBack) { Text("Закрыть") }
         }
-        PushSettings()
-        if (error.isNotEmpty()) MeetingError(error)
-        else if (rows == null) LinearProgressIndicator()
-        else if (rows.isNullOrEmpty()) Text("Пока нет уведомлений", color = Muted)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item { PushSettings() }
+            if (error.isNotEmpty()) item { MeetingError(error) }
+            else if (rows == null) item { LinearProgressIndicator() }
+            else if (rows.isNullOrEmpty()) item { Text("Пока нет уведомлений", color = Muted) }
             items(rows.orEmpty(), key = { it.getLong("id") }) { n ->
-                val slot = MeetingSlot(n.getString("startsAt"), emptyList())
+                val action = n.getString("action")
+                val sessionId = n.optString("sessionId").takeUnless { n.isNull("sessionId") }
+                val peer = n.optString("peer").takeUnless { n.isNull("peer") }.orEmpty()
+                val topic = n.optString("topic").takeUnless { n.isNull("topic") }.orEmpty()
                 Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color.White)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(pushTitle(n.getString("action")).orEmpty(), color = Teal, fontWeight = FontWeight.Bold)
-                        Text(n.getString("topic") + " · " + n.getString("peer"), color = Ink)
-                        Text("${slot.dayLabel} · ${slot.timeLabel} МСК · Стол " + n.getString("tableId"))
-                        if (n.optString("reason").isNotBlank()) Text(n.getString("reason"))
-                        if (n.getString("action") in setOf("confirmed", "reminder")) VenueMapButton(token)
+                        val reminder = programReminder(action)
+                        Text(pushTitle(action, topic) ?: "Обновление", color = Teal, fontWeight = FontWeight.Bold,
+                            maxLines = if (reminder != null) 3 else Int.MAX_VALUE, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                        val detail = if (reminder != null) reminder.takeIf { topic.isNotBlank() }.orEmpty()
+                            else listOf(topic, peer).filter(String::isNotBlank).joinToString(" · ")
+                        if (detail.isNotBlank()) Text(detail, color = Ink)
+                        val time = n.optString("startsAt").takeUnless { it.isBlank() || n.isNull("startsAt") }
+                            ?: n.optString("at")
+                        runCatching { MeetingSlot(time, emptyList()).also { it.dateTime } }.getOrNull()?.let { slot ->
+                            val table = n.optString("tableId").takeUnless { n.isNull("tableId") || it.isBlank() }
+                            Text("${slot.dayLabel} · ${slot.timeLabel} МСК" + (table?.let { " · Стол $it" } ?: ""))
+                        }
+                        if (!n.isNull("reason") && n.optString("reason").isNotBlank()) Text(n.getString("reason"))
+                        if (action == "message" && meetingParticipantId.matches(n.optString("peerId"))) {
+                            TextButton(onClick = { onChat(ChatPeer(n.getString("peerId"), peer,
+                                n.optString("organization"), n.optBoolean("hasAvatar"))) }) { Text("Открыть чат") }
+                        } else if (!sessionId.isNullOrBlank()) {
+                            TextButton(onClick = { onProgram(sessionId) }) { Text("К мероприятию") }
+                        } else if (action == "confirmed" || action == "reminder") VenueMapButton(token)
                     }
                 }
             }
+            item { Spacer(Modifier.height(8.dp)) }
         }
     }
 }

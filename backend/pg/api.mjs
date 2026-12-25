@@ -1,3 +1,4 @@
+import {startProgramClock,noticePage} from './program.mjs';
 import {createServer} from 'node:http';
 import {randomUUID} from 'node:crypto';
 import {existsSync,writeFileSync} from 'node:fs';
@@ -21,6 +22,7 @@ await migrate({source:source&&existsSync(source)?source:undefined,requireExistin
 if(env.SIRIUS_PG_MARKER && !existsSync(env.SIRIUS_PG_MARKER))
   writeFileSync(env.SIRIUS_PG_MARKER,'PostgreSQL initialized\n',{flag:'wx',mode:0o600});
 await expire();
+startProgramClock();
 const timer=setInterval(()=>expire().catch(()=>console.error('Meeting clock error')),1000).unref();
 setInterval(()=>query('DELETE FROM rate_events WHERE at<$1',[Date.now()-3600000])
   .then(()=>query('DELETE FROM sessions WHERE expires_at<$1',[Date.now()]))
@@ -184,11 +186,7 @@ async function handle(req,res){
     return send(res,result.created?201:200,result);
   }
   if(path==='/api/v1/notices'&&get){
-    return ok({notices:await rows(`SELECT n.id,n.action,n.at,n.seen,n.meeting_id AS "meetingId",e.starts_at AS "startsAt",
-      e.table_id AS "tableId",e.reason,m.topic,coalesce(p.full_name,'Участник недоступен') peer FROM notices n
-      JOIN meetings m ON m.id=n.meeting_id JOIN meeting_events e ON e.meeting_id=n.meeting_id AND e.version=n.version
-      LEFT JOIN active_profiles p ON p.user_id=CASE WHEN m.requester_id=$1 THEN m.recipient_id ELSE m.requester_id END
-      WHERE n.user_id=$1 ORDER BY n.id DESC LIMIT 200`,id)});
+    return ok(await noticePage(id,url.searchParams.get('count')==='1'));
   }
   if(path==='/api/v1/notices'&&method==='PUT'){
     const b=await readJson(req);
@@ -196,7 +194,7 @@ async function handle(req,res){
     await query('UPDATE notices SET seen=true WHERE user_id=$1 AND id<=$2',[id,b.through]);
     return ok({ok:true});
   }
-  return routes(req,res,url,path,auth);
+  return routes(req,res,url,path,auth,async()=>{ await catalog(); return profiles; });
 }
 const panel=startPanel();
 const api=createServer((req,res)=>handle(req,res).catch(e=>sendError(res,e)));

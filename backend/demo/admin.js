@@ -46,7 +46,7 @@ async function show(tab) {
       edit.onclick = () => openEditor(row);
       bar.append(item('span', draft ? 'Черновик' : 'Опубликовано', draft ? 'state draft' : 'state'), edit);
       const details = [row.date, [row.startTime, row.endTime].filter(Boolean).join('–'), row.room,
-        row.speakers?.join(', ')].filter(Boolean).join(' · ');
+        row.speakers?.map(s => typeof s === 'string' ? s : s.name).join(', ')].filter(Boolean).join(' · ');
       card.append(bar, item('h3', row.title), item('small', details), item('p', row.description || ''));
       list.append(card);
     }
@@ -65,7 +65,8 @@ function openEditor(row = {}) {
   for (const name of ['title','description','room','startTime','endTime']) field(name).value = row[name] || '';
   field('date').value = row.date || new Date(Date.now() + 10800000).toISOString().slice(0, 10);
   field('label').value = row.label || 'PUBLISHED';
-  field('speakers').value = row.speakers?.join(', ') || '';
+  field('speakers').value = (row.speakers || []).map(s => typeof s === 'string' ? s :
+    [s.name, s.position, s.affiliation, s.role].map(v=>v || '').join(' | ')).join('\n');
   dialog.showModal();
 }
 
@@ -86,7 +87,11 @@ form.onsubmit = e => {
     el('error').textContent = 'Окончание должно быть позже начала.';
     return;
   }
-  if (kind === 'sessions') data.speakers = data.speakers.split(',').map(s => s.trim()).filter(Boolean);
+  if (kind === 'sessions') data.speakers = data.speakers.split('\n').flatMap(line => {
+    if (!line.includes('|')) return line.split(',').map(s => s.trim()).filter(Boolean);
+    const [name,position,affiliation,role] = line.split('|').map(s => s.trim());
+    return name ? [{name,position,affiliation,role}] : [];
+  });
   else delete data.speakers;
   change(current == null ? 'POST' : 'PUT', data);
 };

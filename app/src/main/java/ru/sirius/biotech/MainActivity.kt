@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.pullToRefresh
@@ -110,7 +111,10 @@ internal fun MainExperience(
     var catalogError by remember(account.token) { mutableStateOf<String?>(null) }
     var catalogRefresh by remember(account.token) { mutableStateOf(RefreshState.Idle) }
     var selectedProgramDate by rememberSaveable(account.id) { mutableStateOf<String?>(null) }
-    var onlySaved by remember { mutableStateOf(false) }
+    var onlySaved by rememberSaveable(account.id) { mutableStateOf(false) }
+    var programDetail by rememberSaveable(account.id) { mutableStateOf<String?>(null) }
+    var unread by remember(account.token) { mutableIntStateOf(0) }
+    val pushRevision by ForumPush.revision.collectAsState()
     val context = LocalContext.current
     val programLock = remember(account.token) { Mutex() }
     var savingFavorite by remember(account.token) { mutableStateOf(false) }
@@ -169,6 +173,7 @@ internal fun MainExperience(
         selectedPerson = null
         chatWith = null
         meetingPerson = null
+        programDetail = null
         if (destination == "chats") selectTab(MainTab.Chats)
         else {
             noticesKey++
@@ -176,6 +181,25 @@ internal fun MainExperience(
         }
     }
     LaunchedEffect(pager.settledPage) { focusManager.clearFocus() }
+
+    LaunchedEffect(account.token, lifecycle, notificationsOpen, pushRevision) {
+        if (notificationsOpen) {
+            unread = 0
+            return@LaunchedEffect
+        }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                try {
+                    unread = AccountApi.unreadNotices(account.token)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if ((e as? ApiException)?.status == 401) { onSessionExpired(); return@repeatOnLifecycle }
+                }
+                delay(20_000)
+            }
+        }
+    }
 
     suspend fun refreshNews(force: Boolean) {
         if (newsRefresh != RefreshState.Idle) return
@@ -315,6 +339,7 @@ internal fun MainExperience(
         }
     }
 
+    BackHandler(onlySaved && !notificationsOpen && chatWith == null && !profileOpen && pager.settledPage == MainTab.Program.ordinal) { onlySaved = false }
     val initials = remember(account.fullName) {
         account.fullName.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString("").ifBlank { "У" }
     }
@@ -342,9 +367,18 @@ internal fun MainExperience(
                     onChat = peer?.let { { chatWith = it } })
             }
             else -> Column(Modifier.fillMaxSize().padding(padding)) {
-                TopBar(initials = initials, avatarBytes = account.avatarBytes, onProfile = { profileOpen = true }, onNotifications = { notificationsOpen = true })
+                TopBar(initials = initials, avatarBytes = account.avatarBytes, unread = if (notificationsOpen) 0 else unread,
+                    onProfile = { profileOpen = true }, onNotifications = { notificationsOpen = true })
                 if (notificationsOpen) {
-                    key(noticesKey) { NotificationsScreen(account.token, onBack = { selectTab(MainTab.Feed) }) }
+                    key(noticesKey) {
+                        NotificationsScreen(account.token, onBack = { notificationsOpen = false },
+                            onChat = { chatWith = it },
+                            onProgram = { id ->
+                                onlySaved = true
+                                programDetail = id
+                                selectTab(MainTab.Program)
+                            })
+                    }
                 } else HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { page ->
                     when (MainTab.entries[page]) {
                         MainTab.Feed -> FeedScreen(
@@ -386,6 +420,8 @@ internal fun MainExperience(
                             saved = savedTalks,
                             savingFavorite = savingFavorite,
                             onToggleSaved = ::toggleFavorite,
+                            onDetails = { programDetail = it },
+                            onChat = { chatWith = it },
                             loading = programDays == null && programError == null,
                             error = programError,
                             refresh = programRefresh,
@@ -405,6 +441,19 @@ internal fun MainExperience(
             }
         }
     }
+    programDetail?.let { id ->
+        val session = programDays?.values?.firstNotNullOfOrNull { day -> day.find { it.id == id } }
+        if (session != null) {
+            ProgramDetailDialog(session, id in savedTalks, !savingFavorite,
+                onSave = { toggleFavorite(id) },
+                onChat = { programDetail = null; chatWith = it },
+                onDismiss = { programDetail = null })
+        } else if (programDays != null && programRefresh == RefreshState.Idle) {
+            AlertDialog(onDismissRequest = { programDetail = null },
+                text = { Text("Мероприятие больше не опубликовано.") },
+                confirmButton = { TextButton(onClick = { programDetail = null }) { Text("Закрыть") } })
+        }
+    }
     meetingPerson?.let { person ->
         MeetingDialog(
             token = account.token,
@@ -422,10 +471,14 @@ internal fun MainExperience(
     }
 }
 
-@Composable private fun TopBar(initials: String, avatarBytes: ByteArray?, onProfile: () -> Unit, onNotifications: () -> Unit) {
+@Composable private fun TopBar(initials: String, avatarBytes: ByteArray?, unread: Int, onProfile: () -> Unit, onNotifications: () -> Unit) {
     Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) { Text("SIRIUS", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Teal, letterSpacing = 2.sp); Text("BIOTECH", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = Ink, letterSpacing = 1.sp) }
-        IconButton(onClick = onNotifications) { BadgedBox(badge = { Badge { Text("1") } }) { Icon(Icons.Default.NotificationsNone, "Уведомления", tint = Ink) } }
+        Column(Modifier.weight(1f)) { Text("СИРИУС", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Teal, letterSpacing = 2.sp); Text("БИОТЕХ", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = Ink, letterSpacing = 1.sp) }
+        IconButton(onClick = onNotifications) {
+            BadgedBox(badge = {
+                if (unread > 0) Badge(containerColor = Color(0xFFC62828), contentColor = Color.White) { Text(unread.toString()) }
+            }) { Icon(Icons.Default.NotificationsNone, if (unread > 0) "Уведомления, непрочитанных $unread" else "Уведомления", tint = Ink) }
+        }
         UserAvatar(avatarBytes, initials, 38, Modifier.clickable(onClick = onProfile))
     }
 }
@@ -712,6 +765,8 @@ private val programHeadingFormat = DateTimeFormatter.ofPattern("d MMMM yyyy · E
     saved: Set<String>,
     savingFavorite: Boolean,
     onToggleSaved: (String) -> Unit,
+    onDetails: (String) -> Unit,
+    onChat: (ChatPeer) -> Unit,
     loading: Boolean,
     error: String?,
     refresh: RefreshState,
@@ -719,90 +774,70 @@ private val programHeadingFormat = DateTimeFormatter.ofPattern("d MMMM yyyy · E
 ) {
     val activeDate = byDate.keys.firstOrNull { it.toString() == selectedDate } ?: byDate.keys.firstOrNull()
     val showYear = byDate.isNotEmpty() && byDate.keys.first().year != byDate.keys.last().year
-    val list = remember(byDate, activeDate, onlySaved, saved) {
-        val day = activeDate?.let(byDate::get).orEmpty()
-        if (onlySaved) day.filter { it.id in saved } else day
+    val favorites = remember(byDate, saved) {
+        byDate.mapValues { (_, day) -> day.filter { it.id in saved } }.filterValues { it.isNotEmpty() }
     }
-
-    Column(Modifier.fillMaxSize()) {
-        ScreenTitle("Программа") {
+    val groups = if (onlySaved) favorites else byDate.filterKeys { it == activeDate }
+    val controls: @Composable () -> Unit = {
+        ScreenTitle(if (onlySaved) "Избранное" else "Программа") {
             IconButton(onClick = onRefresh, enabled = refresh == RefreshState.Idle) {
                 Icon(Icons.Default.Refresh, "Обновить программу", tint = Teal)
             }
-            IconButton(onClick = { onSavedOnly(!onlySaved) }) {
-                Icon(if (onlySaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, "Избранное", tint = Teal)
-            }
         }
-        if (activeDate != null) {
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+        OutlinedButton(onClick = { onSavedOnly(!onlySaved) },
+            modifier = Modifier.padding(horizontal = 16.dp).fillMaxWidth(),
+            border = BorderStroke(1.dp, Teal),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = Teal, containerColor = Color.White)) {
+            Icon(if (onlySaved) Icons.AutoMirrored.Filled.ArrowBack else Icons.Default.Bookmark, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(if (onlySaved) "Вся программа" else "Избранное · ${favorites.values.sumOf { it.size }}")
+        }
+        if (!onlySaved && activeDate != null) {
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 byDate.keys.forEach { date ->
                     val label = date.format(programDayFormat)
                     FilterPill(if (showYear) "$label ${date.year}" else label, date == activeDate) { onDate(date) }
                 }
             }
-            Text(
-                activeDate.format(programHeadingFormat),
-                Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
-                fontWeight = FontWeight.Bold, color = Ink,
-            )
-        }
-        RefreshableList(refresh, onRefresh) {
-            if (loading) item {
-                Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = Teal)
-                }
-            }
-            if (error != null) item { ContentError(error) }
-            items(list, key = { it.id }, contentType = { "session" }) { session ->
-                ProgramSessionCard(session, session.id in saved, !savingFavorite) { onToggleSaved(session.id) }
-            }
-            if (!loading && error == null && list.isEmpty()) item {
-                if (onlySaved && activeDate != null) {
-                    EmptyState("В избранном на этот день пока пусто", "Сохраняйте интересные сессии, чтобы собрать своё расписание.", Icons.Default.BookmarkBorder)
-                } else {
-                    EmptyState("Программа пока пуста", "Сессии из панели организатора появятся здесь.", Icons.Default.CalendarMonth)
-                }
-            }
-            item { VenueMapButton(token) }
         }
     }
-}
-
-@Composable private fun ProgramSessionCard(session: ProgramSession, saved: Boolean, enabled: Boolean, onSave: () -> Unit) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    Card(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White),
-    ) {
-        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.Top) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (session.timeAndRoom.isNotBlank()) Text(session.timeAndRoom, fontWeight = FontWeight.SemiBold, color = Teal, fontSize = 13.sp)
-                Text(session.title, fontWeight = FontWeight.Bold, color = Ink, fontSize = 15.sp)
-                if (session.description.isNotBlank()) {
-                    Text(
-                        session.description, color = Muted, fontSize = 12.sp,
-                        maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
-                    )
-                    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Свернуть" else "Подробнее") }
-                } else if (session.speakers.isNotBlank()) {
-                    Text(session.speakers, color = Muted, fontSize = 12.sp)
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val scrollControls = maxHeight < 520.dp * androidx.compose.ui.platform.LocalDensity.current.fontScale
+        Column(Modifier.fillMaxSize()) {
+            if (!scrollControls) controls()
+            BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+                val viewport = maxHeight
+                key(onlySaved, if (onlySaved) null else activeDate) {
+                    RefreshableList(refresh, onRefresh, spacing = 12.dp) {
+                        if (scrollControls) item { Column { controls() } }
+                        if (loading) item {
+                            Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(color = Teal)
+                            }
+                        }
+                        if (error != null) item { ContentError(error) }
+                        groups.forEach { (date, sessions) ->
+                            item {
+                                Text(date.format(programHeadingFormat), Modifier.padding(start = 20.dp, top = 8.dp),
+                                    fontWeight = FontWeight.Bold, color = Ink)
+                            }
+                            items(sessions, key = { it.id }, contentType = { "session" }) { session ->
+                                ProgramSessionCard(session, session.id in saved, !savingFavorite, viewport,
+                                    onSave = { onToggleSaved(session.id) }, onDetails = { onDetails(session.id) }, onChat = onChat)
+                            }
+                        }
+                        if (!loading && error == null && groups.isEmpty()) item {
+                            if (onlySaved) EmptyState("В избранном пока пусто", "Нажмите на закладку у мероприятия. Здесь появится ваше расписание на все дни.", Icons.Default.BookmarkBorder)
+                            else EmptyState("Программа пока пуста", "Сессии из панели организатора появятся здесь.", Icons.Default.CalendarMonth)
+                        }
+                        item { VenueMapButton(token) }
+                    }
                 }
-            }
-            IconButton(onClick = onSave, enabled = enabled) {
-                Icon(
-                    if (saved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
-                    if (saved) "Убрать из избранного" else "Добавить в избранное",
-                    tint = Teal,
-                )
             }
         }
     }
 }
-
 
 @Composable
 private fun ParticipantContacts(token: String, peerId: String) {

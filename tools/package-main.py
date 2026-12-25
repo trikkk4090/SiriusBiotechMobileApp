@@ -17,6 +17,7 @@ source = [
     'backend/' + f for f in [
         'package.json', 'pnpm-lock.yaml', 'pg/database.mjs', 'pg/schema.sql', 'pg/migrate.mjs', 'pg/http.mjs',
         'pg/meetings.mjs', 'pg/api.mjs', 'pg/routes.mjs', 'pg/content.mjs', 'pg/auth.mjs', 'pg/panel.mjs',
+        'program.mjs', 'push.mjs', 'pg/program.mjs', 'pg/push.mjs',
         'pg/import.py', 'pg/index.html', 'pg/panel.js',
         'server.mjs', 'admission.mjs', 'limits.mjs', 'media.mjs', 'check_media.py', 'storage.mjs', 'meetings.mjs', 'venue-routing.mjs', 'recommendations.mjs',
         'python.mjs', 'mail.mjs', 'mail.py', 'main/start.mjs', 'main/health.mjs',

@@ -72,6 +72,15 @@ test('private chat history persists, paginates, and can be retrieved only by its
   assert.deepEqual((await push(alice)).events, []);
   assert.deepEqual((await push(bob)).events, [{id:1,action:'message'}]);
   assert.deepEqual((await push(carol)).events, []);
+  const notices = new URL('/api/v1/notices',base);
+  const count = async user => (await (await fetch(notices+'?count=1',{headers:headers(user)})).json()).unread;
+  assert.equal(await count(alice),0);
+  assert.equal(await count(bob),1);
+  const noticePage = await (await fetch(notices,{headers:headers(bob)})).json();
+  assert.equal(noticePage.notices[0].peerId,alice.id);
+  const marked = await fetch(notices,{method:'PUT',headers:headers(bob),body:JSON.stringify({through:noticePage.notices[0].id})});
+  assert.equal(marked.status,200);
+  assert.equal(await count(bob),0);
   assert.equal((await send(alice, carol, 'Привет!', clientId)).status, 409);
 
   const replyResponse = await send(bob, alice, 'Ответ');

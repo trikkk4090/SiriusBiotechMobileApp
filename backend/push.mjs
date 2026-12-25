@@ -41,6 +41,14 @@ export async function deliverPush(res, url, id, { read, authorize, send, fail })
 
 export function pushPage(rows, after) {
   // Advance past retracted messages even when nothing may be displayed.
-  const events = rows.filter(row => row.action).map(({id, action}) => ({id, action}));
+  const events = rows.filter(row => row.action).map(({id, action, programTitle}) => {
+    // Only the published program title belongs in a reminder. Keep private chats
+    // and meeting topics out of the device notification payload.
+    if ((action === 'program15' || action === 'program5') && programTitle?.trim()) {
+      const title = programTitle.trim().replace(/\s+/gu, ' ');
+      return {id, action, programTitle: Array.from(title).slice(0, 512).join('')};
+    }
+    return {id, action};
+  });
   return {next: rows.at(-1)?.id ?? after, events};
 }

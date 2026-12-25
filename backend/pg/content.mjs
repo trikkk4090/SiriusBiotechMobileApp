@@ -1,3 +1,4 @@
+import {publishedSessions} from '../program.mjs';
 import { fail, iso as nowIso } from './http.mjs';
 import { rows } from './database.mjs';
 export { remoteContentAdminCode, publishedContent, listLocalContent };
@@ -99,28 +100,6 @@ function publishedPosts(payload) {
       label: String(row.label || '').trim()
     }))
     .filter(row => row.title);
-}
-
-function publishedSessions(payload, allowUnlabelled = false) {
-  return payload.filter(row => {
-    if (!row) return false;
-    const status = row.label || row.status;
-    return status === 'PUBLISHED' || /^ADAPTED\d{4}$/.test(status) || (allowUnlabelled && !status);
-  }).map(row => {
-    const speakers = Array.isArray(row.speakers) ? row.speakers : [];
-    return {
-      id: String(row.id ?? '').trim(),
-      title: String(row.title ?? '').trim(),
-      date: String(row.date ?? '').trim(),
-      startTime: String(row.startTime ?? row.start_time ?? '').trim(),
-      endTime: String(row.endTime ?? row.end_time ?? '').trim(),
-      room: String(row.room ?? '').trim(),
-      description: String(row.description ?? '').trim(),
-      speakers: [...new Set(speakers.map(speaker =>
-        String((typeof speaker === 'string' ? speaker : speaker?.name) ?? '').trim()).filter(Boolean))],
-      speaker: String(row.speaker ?? '').trim(),
-    };
-  }).filter(row => row.id && row.title && /^\d{4}-\d{2}-\d{2}$/.test(row.date));
 }
 
 async function readRemoteContent(kind, cookie) {

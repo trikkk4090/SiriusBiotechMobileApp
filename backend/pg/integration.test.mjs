@@ -7,6 +7,7 @@ import {randomUUID} from 'node:crypto';
 import {pool,one,query} from './database.mjs';
 import {expire} from './meetings.mjs';
 import {migrate} from './migrate.mjs';
+import {deliverProgram,refreshSchedule} from './program.mjs';
 
 test('PostgreSQL accounts, concurrent booking, chat, policy and admissions',async t=>{
   assert.equal(process.env.PGDATABASE,'sirius_test');
@@ -148,7 +149,14 @@ test('PostgreSQL accounts, concurrent booking, chat, policy and admissions',asyn
   assert.deepEqual(reconnected.events,[]);
   await api(v.token,'chats/changes');
   await api(v.token,'chats/messages');
-  await api(v.token,'notices');
+  const unread=async who=>(await api(who.token,'notices?count=1')).unread;
+  const viewed=(await api(v.token,'notices')).notices;
+  assert.equal(viewed[0].action,'message');
+  assert.equal(viewed[0].peerId,u.id);
+  assert.equal(await unread(v),5);
+  await api(v.token,'notices',{through:viewed[0].id},200,'PUT');
+  assert.equal(await unread(v),0);
+  assert.equal(await unread(u),4);
   await api(admin,'admin/api/meetings');
   await api(admin,'admin/api/participants');
   const hidden={starts:[slots[3].startsAt],close:true};
@@ -159,6 +167,9 @@ test('PostgreSQL accounts, concurrent booking, chat, policy and admissions',asyn
   await api(u.token,'meetings/personal',hidden,409,'PUT');
   await api(admin,'admin/api/forum',{closed:[{startsAt:invite.startsAt}]},409);
   await api(admin,'admin/api/cancel',{id:invite.id,version:1,reason:'Тест'});
+  assert.equal(await unread(v),2);
+  await api(v.token,'notices',{through:viewed[0].id},200,'PUT');
+  assert.equal(await unread(v),2);
   for(const who of [u,v])assert.equal((await inbox(who)).events.at(-1).action,'cancelled');
   const proposeAgain=async()=> (await api(u.token,'meetings',request(v,4),201)).meeting;
   const withdraw=await proposeAgain();
@@ -213,4 +224,41 @@ test('PostgreSQL accounts, concurrent booking, chat, policy and admissions',asyn
   assert.equal(rejected.error.code,'INVALID_AVATAR');
   assert.equal((await api(v.token,'users/me')).user.profile.avatarBase64,photo(mpf).avatarBase64);
   assert.equal((await save({avatarBase64:null})).user.profile.avatarBase64,null);
+  const start=Date.parse('2031-05-20T12:00:00+03:00');
+  const session={id:'test_agenda',date:'2031-05-20',start_time:'12:00',title:'Тестовая секция',label:'PUBLISHED',
+    speakers:[{name:'Тест Тестов',role:'moderator',affiliation:'Форум',privateCode:'redacted'}]};
+  await api(admin,'admin/api/sessions',session,201);
+  const program=(await api(v.token,'program')).sessions[0];
+  assert.equal(program.speakerDetails[0].role,'moderator');
+  assert.ok(!JSON.stringify(program).includes('redacted'));
+  assert.equal(program.speakerDetails[0].userId,undefined);
+  const favorite=method=>api(v.token,'users/me/favorites?sessionId=test_agenda',null,200,method);
+  await favorite('PUT');
+  await favorite('PUT');
+  await refreshSchedule();
+  const base=(await api(v.token,'push')).next;
+  await deliverProgram(start-900001);
+  assert.equal((await inbox(v,base)).events.length,0);
+  await deliverProgram(start-900000);
+  await deliverProgram(start-899000);
+  assert.deepEqual((await inbox(v,base)).events.map(e=>e.action),['program15']);
+  await deliverProgram(start-300000);
+  await deliverProgram(start-280000);
+  assert.deepEqual((await inbox(v,base)).events,[
+    {id:base+1,action:'program15',programTitle:session.title},
+    {id:base+2,action:'program5',programTitle:session.title}
+  ]);
+  const latest=(await api(v.token,'notices')).notices[0];
+  assert.equal(latest.sessionId,session.id);
+  assert.equal(Date.parse(latest.startsAt),start);
+  await favorite('DELETE');
+  assert.deepEqual((await inbox(v,base)).events,[]);
+  await favorite('PUT');
+  await api(admin,'admin/api/sessions/test_agenda',{start_time:'13:00'},200,'PATCH');
+  await refreshSchedule();
+  await deliverProgram(start-300000);
+  assert.equal((await api(v.token,'push')).next,base+2);
+  await favorite('DELETE');
+  await deliverProgram(start+3600000-900000);
+  assert.equal((await api(v.token,'push')).next,base+2);
 });

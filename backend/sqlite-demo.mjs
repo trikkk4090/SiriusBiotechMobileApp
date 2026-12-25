@@ -1,3 +1,4 @@
+import {publishedSessions,withSpeakers,startMillis} from './program.mjs';
 import { productionStorage, applyDeletions, logDeletion, dailyBackups } from './storage.mjs';
 import { mediaLimit, validateAvatar, validateMedia, checkQuota } from './media.mjs';
 import { createAdmission } from './admission.mjs';
@@ -10,7 +11,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadVenueRouting, makeVenueRoute, VenueRouteError } from './venue-routing.mjs';
 import { createMeetingService } from './meetings.mjs';
-import { demoPush } from './demo/push.mjs';
+import { demoPush, demoNotices } from './demo/push.mjs';
 import { createRecommendations } from './recommendations.mjs';
 import { mailer as smtpMailer } from './mail.mjs';
 
@@ -182,7 +183,7 @@ function normalizePhone(value) {
 class HttpError extends Error { constructor(status, code, message) { super(message); this.status = status; this.code = code; } }
 const fail = (status, code, message) => { throw new HttpError(status, code, message); };
 const meetings = createMeetingService(db, fail);
-const push = demoPush(db, getAuth, send, fail);
+const push = demoPush(db, getAuth, send, fail, publishedContent);
 let catalogRevision = randomUUID();
 const catalogWaiters = new Set();
 function catalogChanged() {
@@ -495,28 +496,6 @@ function publishedPosts(payload) {
     .filter(row => row.title);
 }
 
-function publishedSessions(payload, allowUnlabelled = false) {
-  return payload.filter(row => {
-    if (!row) return false;
-    const status = row.label || row.status;
-    return status === 'PUBLISHED' || /^ADAPTED\d{4}$/.test(status) || (allowUnlabelled && !status);
-  }).map(row => {
-    const speakers = Array.isArray(row.speakers) ? row.speakers : [];
-    return {
-      id: String(row.id ?? '').trim(),
-      title: String(row.title ?? '').trim(),
-      date: String(row.date ?? '').trim(),
-      startTime: String(row.startTime ?? row.start_time ?? '').trim(),
-      endTime: String(row.endTime ?? row.end_time ?? '').trim(),
-      room: String(row.room ?? '').trim(),
-      description: String(row.description ?? '').trim(),
-      speakers: [...new Set(speakers.map(speaker =>
-        String((typeof speaker === 'string' ? speaker : speaker?.name) ?? '').trim()).filter(Boolean))],
-      speaker: String(row.speaker ?? '').trim(),
-    };
-  }).filter(row => row.id && row.title && /^\d{4}-\d{2}-\d{2}$/.test(row.date));
-}
-
 function listLocalContent(kind) {
   return db.prepare('SELECT payload_json FROM local_content WHERE kind=? ORDER BY rowid DESC')
     .all(kind).map(row => JSON.parse(row.payload_json));
@@ -717,6 +696,15 @@ const server = createServer(async (req, res) => {
       ...(!demo && { mail: localInbox ? 'mailpit' : 'smtp', content: remoteContentAdminCode ? 'panel' : localOperators.size ? 'local' : 'none' }),
     });
     if (req.method === 'GET' && path === '/api/v1/push') return await push(req,res,url);
+    if (path === '/api/v1/notices' && req.method === 'GET') {
+      return send(res,200,demoNotices(db,getAuth(req).id,url.searchParams.get('count')==='1'));
+    }
+    if (path === '/api/v1/notices' && req.method === 'PUT') {
+      const {through} = await readJson(req);
+      if (!Number.isSafeInteger(through)) fail(400,'INVALID','Укажите уведомление.');
+      db.prepare('UPDATE demo_push SET seen=1 WHERE user_id=? AND id<=?').run(getAuth(req).id,through);
+      return send(res,200,{ok:true});
+    }
     if (req.method === 'GET' && path === '/api/v1/recommendations') {
       return send(res, 200, recommendations.forUser(getAuth(req).id));
     }
@@ -1019,7 +1007,9 @@ const server = createServer(async (req, res) => {
       if (kind === 'posts') return send(res, 200, content);
       // The panel cache is shared. Only attach bookmarks to this participant's response.
       const { id } = getAuth(req);
-      return send(res, 200, { ...content, favoriteSessionIds: favoriteIds(id) });
+      const participants = db.prepare(`SELECT p.user_id,p.full_name,p.position_status,p.organization,p.avatar_data IS NOT NULL AS has_avatar
+        FROM profiles p JOIN users u ON u.id=p.user_id WHERE u.account_status='active' AND p.completed=1`).all();
+      return send(res, 200, { ...content, sessions:withSpeakers(content.sessions,participants,id), favoriteSessionIds: favoriteIds(id) });
     }
 
     if (path === '/api/v1/users/me/favorites' && ['PUT', 'DELETE'].includes(req.method)) {
@@ -1028,12 +1018,13 @@ const server = createServer(async (req, res) => {
       if (!sessionId) fail(400, 'INVALID_SESSION_ID', 'Укажите сессию программы.');
       if (req.method === 'PUT') {
         const { sessions } = await publishedContent('sessions');
-        if (!sessions.some(session => session.id === sessionId)) {
+        const session = sessions.find(s => s.id === sessionId);
+        if (!session) {
           fail(404, 'SESSION_NOT_FOUND', 'Сессия недоступна. Обновите программу.');
         }
         getAuth(req);
-        db.prepare('INSERT INTO program_favorites(user_id, session_id) VALUES(?,?) ON CONFLICT DO NOTHING')
-          .run(id, sessionId);
+        db.prepare('INSERT INTO program_favorites(user_id,session_id,added_ms,start_ms,title) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING')
+          .run(id, sessionId, Date.now(), startMillis(session), session.title);
       } else {
         db.prepare('DELETE FROM program_favorites WHERE user_id=? AND session_id=?').run(id, sessionId);
       }

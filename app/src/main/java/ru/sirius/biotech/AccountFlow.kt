@@ -110,6 +110,11 @@ data class AccountSession(
 )
 internal class ApiException(val status: Int, message: String) : Exception(message)
 internal data class Program(val byDate: Map<LocalDate, List<ProgramSession>>, val favoriteIds: Set<String>)
+internal data class ProgramSpeaker(
+    val name: String, val role: String, val position: String, val affiliation: String, val peer: ChatPeer?
+) {
+    val subtitle: String get() = listOf(role, position, affiliation).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+}
 internal data class ProgramSession(
     val id: String,
     val date: LocalDate,
@@ -118,7 +123,7 @@ internal data class ProgramSession(
     val endTime: String,
     val room: String,
     val description: String,
-    val speakers: String,
+    val speakers: List<ProgramSpeaker>,
 ) {
     val timeAndRoom: String = run {
         val time = listOf(startTime, endTime).filter(String::isNotBlank).joinToString("–")
@@ -413,7 +418,13 @@ internal object AccountApi {
         return request("api/v1/meetings/personal", if (body == null) "GET" else "PUT", body, token)
     }
 
+    suspend fun unreadNotices(token: String) = request("api/v1/notices?count=1", token = token).getInt("unread")
+
     suspend fun notices(token: String) = request("api/v1/notices", token = token).getJSONArray("notices")
+
+    suspend fun markNoticesSeen(token: String, through: Long) {
+        request("api/v1/notices", "PUT", JSONObject().put("through", through), token)
+    }
 
     suspend fun password(token: String, current: String, next: String, repeat: String) {
         request("api/v1/users/me/password", "POST", JSONObject().put("currentPassword", current)
@@ -533,15 +544,33 @@ internal object AccountApi {
             val title = row.optString("title").trim()
             val id = row.optString("id").trim()
             if (title.isBlank() || id.isBlank()) return@mapNotNull null
-            val speakers = row.optJSONArray("speakers")?.let { array ->
-                (0 until array.length()).mapNotNull { i -> (array.opt(i) as? String)?.takeIf(String::isNotBlank) }
-            }.orEmpty()
+            val people = row.optJSONArray("speakerDetails") ?: row.optJSONArray("speakers") ?: JSONArray()
+            val speakers = (0 until people.length()).mapNotNull speaker@{ i ->
+                val info = people.optJSONObject(i)
+                val name = (info?.optString("name") ?: people.optString(i)).trim()
+                if (name.isBlank()) return@speaker null
+                val role = when (val value = info?.optString("role").orEmpty()) {
+                    "host" -> "Ведущий"
+                    "moderator" -> "Модератор"
+                    "speaker", "" -> "Спикер"
+                    else -> value
+                }
+                val org = info?.optString("affiliation").orEmpty()
+                val peer = info?.optString("userId")?.takeIf(meetingParticipantId::matches)?.let {
+                    ChatPeer(it, name, info.optString("organization", org), info.optBoolean("hasAvatar"))
+                }
+                ProgramSpeaker(name, role, info?.optString("position").orEmpty(), org, peer)
+            }.ifEmpty {
+                row.optString("speaker").takeIf { it.isNotBlank() }?.let {
+                    listOf(ProgramSpeaker(it, "Спикер", "", "", null))
+                }.orEmpty()
+            }
             ProgramSession(
                 id = id, date = date, title = title,
                 startTime = row.optString("startTime", row.optString("start_time")),
                 endTime = row.optString("endTime", row.optString("end_time")),
                 room = row.optString("room"), description = row.optString("description"),
-                speakers = speakers.joinToString(", ").ifBlank { row.optString("speaker") },
+                speakers = speakers,
             )
         }.distinctBy(ProgramSession::id).sortedWith(
             compareBy<ProgramSession> { it.date }.thenBy { it.startTime.ifBlank { "99:99" } }.thenBy { it.title }
@@ -832,7 +861,7 @@ fun AccountRoot() {
     ) {
         Column(Modifier.fillMaxSize().background(Canvas).verticalScroll(rememberScrollState()).padding(horizontal = 22.dp, vertical = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Box(Modifier.size(62.dp).clip(RoundedCornerShape(20.dp)).background(Mint), Alignment.Center) { Text("S", color = Teal, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold) }
-            Text("SIRIUS BIOTECH", Modifier.padding(top = 14.dp), color = Teal, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+            Text("СИРИУС БИОТЕХ", Modifier.padding(top = 14.dp), color = Teal, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
             Text(when (mode) { "verify" -> "Подтвердите почту"; "reset-email", "reset-confirm" -> "Восстановление пароля"; "register" -> if (demo) "Создать аккаунт" else "По коду из письма"; else -> "По паролю" }, Modifier.padding(top = 8.dp), color = Ink, fontSize = 25.sp, fontWeight = FontWeight.Bold)
             Text(when (mode) { "verify" -> "Введите код, отправленный на $email"; "reset-email", "reset-confirm" -> "Восстановим доступ к вашему аккаунту"; "register" -> if (demo) "Зарегистрируйтесь для участия в саммите" else "Для первого и повторного входа"; else -> "Войдите, чтобы продолжить знакомство" }, Modifier.padding(top = 6.dp, bottom = 22.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 13.sp)
             if (AccountApi.canSelectServer && !codeMode) {
