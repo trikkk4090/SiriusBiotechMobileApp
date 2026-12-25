@@ -2,9 +2,9 @@ param([switch]$ConnectContentPanel)
 
 $ErrorActionPreference = 'Stop'
 $env:NODE_ENV = 'development'
-if (-not $env:HOST) { $env:HOST = '0.0.0.0' }
+if (-not $env:HOST) { $env:HOST = '127.0.0.1' }
 if (-not $env:PORT) { $env:PORT = '8080' }
-$env:ALLOW_ANY_EMAIL = 'true'
+$env:ALLOW_ANY_EMAIL = 'false'
 
 $nodeCommand = Get-Command node -CommandType Application -ErrorAction SilentlyContinue
 if ($nodeCommand) {
@@ -58,7 +58,7 @@ try {
         $env:SIRIUS_CONTENT_ADMIN_CODE = $null
     }
 
-    & $nodeExecutable "--env-file-if-exists=$PSScriptRoot\.env" --watch "$PSScriptRoot\server.mjs"
+    & $nodeExecutable "--env-file-if-exists=$PSScriptRoot\.env" --watch "$PSScriptRoot\pg\api.mjs"
 } finally {
     $env:SIRIUS_CONTENT_BASE_URL = $previousPanelUrl
     $env:SIRIUS_CONTENT_ADMIN_CODE = $previousPanelCode

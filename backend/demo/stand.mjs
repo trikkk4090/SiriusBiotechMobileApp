@@ -8,7 +8,7 @@ export function demoMailer(demo = true) {
   return {
     configured: true,
     async send(recipient, purpose, code) {
-      const task = purpose === 'verify' ? 'подтверждения регистрации' : 'сброса пароля';
+      const task = purpose === 'verify' ? 'входа' : purpose === 'delete' ? 'удаления аккаунта' : 'сброса пароля';
       const response = await fetch(inbox + '/api/v1/send', {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
         headers: { 'Content-Type': 'application/json' },

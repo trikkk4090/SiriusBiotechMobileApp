@@ -17,7 +17,7 @@ async function startBackend(t, allowedEmail, options = {}) {
   const server = spawn(process.execPath, ['--import', './fixtures/mailbox.mjs', 'server.mjs'], {
     cwd: import.meta.dirname, windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-    env: { HOST: '127.0.0.1', PORT: '0', NODE_ENV: 'test', SIRIUS_DB_PATH: path,
+    env: { ALLOW_ANY_EMAIL: 'true', HOST: '127.0.0.1', PORT: '0', NODE_ENV: 'test', SIRIUS_DB_PATH: path,
       ...options,
       ...(allowedEmail ? { ALLOWED_EMAILS_FILE: allowlist } : {}) },
   });
@@ -68,7 +68,7 @@ test('SMTP failure preserves the prior code and password, reset is single-use', 
   assert.match(mailbox[0].code, /^\d{6}$/);
   assert.equal((await post('resend-code')).status, 429);
   const db = new DatabaseSync(path);
-  db.exec('UPDATE email_challenges SET sent_at=sent_at-61000');
+  db.exec('UPDATE email_challenges SET sent_at=sent_at-61000; UPDATE rate_events SET at=at-61000');
   db.close();
   assert.equal((await post('register', { password: 'replacement-password' })).status, 503);
   assert.equal((await post('verify-email', { code: mailbox[0].code })).status, 201);
@@ -76,6 +76,7 @@ test('SMTP failure preserves the prior code and password, reset is single-use', 
   const reset = await post('reset/request');
   assert.equal(reset.status, 200);
   assert.ok(!('debugCode' in await reset.json()));
+  for (let i = 0; i < 100 && mailbox.length < 2; i++) await delay(10);
   assert.equal(mailbox[1].purpose, 'reset');
   const body = { newPassword: 'new-test-password', code: mailbox[1].code };
   assert.equal((await post('reset/confirm', body)).status, 200);
@@ -176,7 +177,7 @@ test('live directory reports additions, changed details, ranking and removal wit
   await change(() => update(me, 'Лиза Лапина', ''));
   assert.equal(current.recommendations[0].reasonCode, 'same_category');
   assert.equal(current.recommendations[0].score, 0);
-  await change(() => fetch(url + '/users/me/delete', { method: 'POST', headers: peer }));
+  await change(() => fetch(url + '/users/me/delete', { method: 'POST', headers: peer, body: JSON.stringify({ password: 'directory-test-password' }) }));
   assert.equal(current.total, 1);
   assert.deepEqual(current.participants, []);
   assert.deepEqual(current.recommendations, []);
@@ -190,7 +191,7 @@ test('lazy avatars preserve catalog visibility, authentication and the legacy re
   const [me, visible, missing, incomplete, deleted] = ['a', 'b', 'c', 'd', 'e'].map(c => c.repeat(32));
   try {
     for (const id of [me, visible, missing, incomplete, deleted]) {
-      db.prepare("INSERT INTO users VALUES(?,?,'','','',?,'','')").run(id, id + '@example.org', id === deleted ? 'deleted' : 'active');
+      db.prepare("INSERT INTO users VALUES(?,?,'','','',?,'','')").run(id, id + '@example.test', id === deleted ? 'deleted' : 'active');
       db.prepare(`INSERT INTO profiles(user_id,full_name,avatar_data,completed,updated_at)
         VALUES(?,?,?,?,'')`).run(id, id, id === missing ? null : jpeg, id === incomplete ? 0 : 1);
     }
@@ -208,4 +209,86 @@ test('lazy avatars preserve catalog visibility, authentication and the legacy re
   const response = await fetch(avatar(visible), auth);
   assert.equal(response.headers.get('content-type'), 'image/jpeg');
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), jpeg);
+});
+
+test('revocation changes other participants’ views and releases both kinds of reservations before any request by the revoked user', async t => {
+  const { url, allowlist, path } = await startBackend(t, 'a@example.test\nb@example.test');
+  const db = new DatabaseSync(path);
+  const a = 'a'.repeat(32), b = 'b'.repeat(32);
+  try {
+    for (const id of [a, b]) {
+      db.prepare("INSERT INTO users VALUES(?,?,'','','','active','','')").run(id, id[0] + '@example.test');
+      db.prepare(`INSERT INTO profiles(user_id,full_name,completed,avatar_data,email_visibility,category,updated_at)
+        VALUES(?,?,1,X'FF','everyone','Студент','')`).run(id, id);
+      db.prepare("INSERT INTO sessions VALUES(?,?,?,'')").run(createHash('sha256').update(id).digest('hex'), id, Date.now()+60000);
+    }
+    const get = (path, token = a) => fetch(url + path, { headers: { Authorization: 'Bearer ' + token } });
+    const initial = await (await get('/participants?live=1')).json();
+    assert.equal(initial.recommendations[0].candidateId, b);
+    assert.equal((await get('/participants/' + b + '/contacts')).status, 200);
+    for (const [i, status] of ['pending','confirmed'].entries()) {
+      db.prepare("INSERT INTO meetings VALUES(?,?,?,?,?,'04','',?)").run(i+1, b, a, status, '2099-01-0' + (i+1), status);
+    }
+    writeFileSync(allowlist, 'a@example.test');
+    const next = await (await get('/participants?live=1')).json();
+    assert.notEqual(initial.revision, next.revision);
+    assert.deepEqual(next.participants, []);
+    assert.deepEqual(next.recommendations, []);
+    for (const endpoint of ['contacts','avatar']) assert.equal((await get('/participants/' + b + '/' + endpoint)).status, 404);
+    assert.equal((await get('/meetings/availability?peerId=' + b)).status, 404);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM meetings WHERE status='cancelled'").get().n, 2);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sessions WHERE user_id=?').get(b).n, 0);
+    assert.ok((await (await get('/meetings')).json()).meetings.every(m => m.peer.fullName !== b));
+    writeFileSync(allowlist, 'a@example.test\nb@example.test');
+    assert.equal((await get('/participants/' + b + '/contacts')).status, 200);
+    assert.equal((await get('/users/me', b)).status, 401);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM meetings WHERE status='cancelled'").get().n, 2);
+  } finally { db.close(); }
+});
+
+test('idle expiry slides, logout affects one session and logout-all revokes both', async t => {
+  const { url, mailbox, path } = await startBackend(t);
+  const email = 'logout@example.test', password = 'logout-test-password';
+  const post = (action, fields = {}, token) => fetch(url + '/auth/' + action, {
+    method: 'POST', body: JSON.stringify({email, ...fields}), headers: token ? {Authorization: 'Bearer '+token} : {},
+  });
+  await post('register', {password});
+  const first = (await (await post('verify-email', {code: mailbox[0].code})).json()).token;
+  const login = async () => (await (await post('login', {password})).json()).token;
+  const second = await login();
+  const me = token => fetch(url + '/users/me', {headers: {Authorization: 'Bearer '+token}});
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('UPDATE sessions SET expires_at=' + (Date.now()+60000));
+    assert.equal((await me(first)).status, 200);
+    assert.ok(db.prepare('SELECT MAX(expires_at) AS end FROM sessions').get().end > Date.now()+29*86400000);
+    assert.equal((await post('logout', {}, first)).status, 200);
+    assert.equal((await me(first)).status, 401);
+    assert.equal((await me(second)).status, 200);
+    const third = await login();
+    assert.equal((await post('logout-all', {}, third)).status, 200);
+    assert.equal((await me(second)).status, 401);
+    assert.equal((await me(third)).status, 401);
+    const last = await login();
+    db.exec('UPDATE sessions SET expires_at=0');
+    assert.equal((await me(last)).status, 401);
+  } finally { db.close(); }
+});
+
+test('reset hides SMTP errors, quota and account existence, default registration is closed', async t => {
+  const { url, mailbox } = await startBackend(t, 'safe@example.test', { FAIL_DELIVERY: '2' });
+  const post = (action, email, fields = {}) => fetch(url + '/auth/' + action, {method:'POST',body:JSON.stringify({email,...fields})});
+  const email = 'safe@example.test';
+  await post('register', email, {password:'test-password-123'});
+  await post('verify-email', email, {code:mailbox[0].code});
+  const reset = async address => {
+    const response = await post('reset/request', address);
+    assert.equal(response.status, 200);
+    return response.text();
+  };
+  const unknown = await reset('other@example.test');
+  assert.equal(await reset(email), unknown);
+  assert.equal(await reset(email), unknown);
+  const locked = await startBackend(t, null, {ALLOW_ANY_EMAIL:'false'});
+  assert.equal((await fetch(locked.url+'/auth/register', { method:'POST', body:JSON.stringify({email,password:'test-password-123'}) })).status,403);
 });

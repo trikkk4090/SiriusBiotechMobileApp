@@ -78,9 +78,11 @@ private enum class RefreshState { Idle, Background, Manual }
 internal fun MainExperience(
     account: AccountSession,
     onLogout: () -> Unit,
+    onLogoutAll: () -> Unit,
+    onSessionExpired: () -> Unit,
     onEditProfile: () -> Unit,
     onVisibilitySaved: suspend (AccountSession) -> Unit,
-    onDeleteAccount: () -> Unit,
+    onDeleteAccount: (String, Boolean) -> Unit,
 ) {
     val pager = rememberPagerState { MainTab.entries.size }
     var notificationsOpen by remember { mutableStateOf(false) }
@@ -89,7 +91,7 @@ internal fun MainExperience(
     var savingVisibility by remember(account.id) { mutableStateOf(false) }
     var visibilityError by remember(account.id) { mutableStateOf<String?>(null) }
     var chatWith by remember(account.id) { mutableStateOf<ChatPeer?>(null) }
-    var meetingPerson by remember(account.id) { mutableStateOf<Person?>(null) }
+    var meetingPerson by remember(account.id) { mutableStateOf<Pair<String, String>?>(null) }
     var meetingSection by rememberSaveable(account.id) { mutableStateOf(MeetingSection.Incoming) }
     val peopleState = rememberSaveableStateHolder()
     var catalog by remember(account.token) { mutableStateOf<ParticipantCatalog?>(null) }
@@ -126,7 +128,7 @@ internal fun MainExperience(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if ((error as? ApiException)?.status == 401) onLogout()
+                if ((error as? ApiException)?.status == 401) onSessionExpired()
                 else visibilityError = "Не удалось сохранить видимость контактов. Повторите выбор."
             } finally {
                 savingVisibility = false
@@ -157,7 +159,7 @@ internal fun MainExperience(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            if ((error as? ApiException)?.status == 401) onLogout()
+            if ((error as? ApiException)?.status == 401) onSessionExpired()
             else newsError = (error as? ApiException)?.message ?: "Не удалось обновить новости."
         } finally {
             newsRefresh = RefreshState.Idle
@@ -177,7 +179,7 @@ internal fun MainExperience(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            if ((error as? ApiException)?.status == 401) onLogout()
+            if ((error as? ApiException)?.status == 401) onSessionExpired()
             else programError = (error as? ApiException)?.message ?: "Не удалось обновить программу."
         } finally {
             programRefresh = RefreshState.Idle
@@ -197,7 +199,7 @@ internal fun MainExperience(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if ((error as? ApiException)?.status == 401) onLogout()
+                if ((error as? ApiException)?.status == 401) onSessionExpired()
                 else programError = (error as? ApiException)?.message ?: "Не удалось изменить избранное. Повторите попытку."
             } finally {
                 savingFavorite = false
@@ -229,7 +231,7 @@ internal fun MainExperience(
                 } catch (error: Exception) {
                     catalogRefresh = RefreshState.Idle
                     if ((error as? ApiException)?.status == 401) {
-                        onLogout()
+                        onSessionExpired()
                         return@repeatOnLifecycle
                     }
                     catalogError = if (catalog == null) "Не удалось загрузить список. Повторим автоматически."
@@ -246,7 +248,7 @@ internal fun MainExperience(
     }
     val chatsVisible = !profileOpen && (chatWith != null ||
         (selectedPerson == null && !notificationsOpen && pager.settledPage == MainTab.Chats.ordinal))
-    val expireSession by rememberUpdatedState(onLogout)
+    val expireSession by rememberUpdatedState(onSessionExpired)
     LaunchedEffect(chats, chatsVisible, lifecycle) {
         if (!chatsVisible) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -267,17 +269,21 @@ internal fun MainExperience(
             }
         }
     }
-    LaunchedEffect(account.token) {
-        while (isActive) {
-            refreshNews(force = false)
-            delay(60_000)
+    LaunchedEffect(account.token, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                refreshNews(force = false)
+                delay(60_000)
+            }
         }
     }
-    LaunchedEffect(account.token, pager.settledPage, notificationsOpen) {
+    LaunchedEffect(account.token, lifecycle, pager.settledPage, notificationsOpen) {
         if (!notificationsOpen && pager.settledPage == MainTab.Program.ordinal) {
-            while (isActive) {
-                refreshProgram(force = false)
-                delay(60_000)
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (isActive) {
+                    refreshProgram(force = false)
+                    delay(60_000)
+                }
             }
         }
     }
@@ -292,26 +298,26 @@ internal fun MainExperience(
     }) { padding ->
         when {
             profileOpen -> ProfileScreen(
-                account, onBack = { profileOpen = false }, onLogout, onEditProfile, onDeleteAccount,
+                account, onBack = { profileOpen = false }, onLogout, onLogoutAll, onEditProfile, onDeleteAccount,
                 savingVisibility, visibilityError, ::changeVisibility,
             )
             chatWith != null -> {
                 val peer = chatWith!!
                 key(peer.id) {
-                    ChatScreen(peer, account.id, chats, chatSyncError, onBack = { chatWith = null }, onSessionExpired = onLogout)
+                    ChatScreen(peer, account.id, chats, chatSyncError, onMeet = { meetingPerson = peer.id to peer.name }, onBack = { chatWith = null }, onSessionExpired = onSessionExpired)
                 }
             }
             selectedPerson != null -> {
                 val person = selectedPerson!!
                 val peer = ChatPeer.fromPerson(person)
                 PersonScreen(person, account.token, onBack = { selectedPerson = null },
-                    onMeet = if (meetingParticipantId.matches(person.id)) ({ meetingPerson = person }) else null,
+                    onMeet = if (meetingParticipantId.matches(person.id)) ({ meetingPerson = person.id to person.name }) else null,
                     onChat = peer?.let { { chatWith = it } })
             }
             else -> Column(Modifier.fillMaxSize().padding(padding)) {
                 TopBar(initials = initials, avatarBytes = account.avatarBytes, onProfile = { profileOpen = true }, onNotifications = { notificationsOpen = true })
                 if (notificationsOpen) {
-                    NotificationsScreen(onBack = { selectTab(MainTab.Feed) })
+                    NotificationsScreen(account.token, onBack = { selectTab(MainTab.Feed) })
                 } else HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { page ->
                     when (MainTab.entries[page]) {
                         MainTab.Feed -> FeedScreen(
@@ -341,7 +347,7 @@ internal fun MainExperience(
                             section = meetingSection,
                             onSection = { meetingSection = it },
                             onPeople = { selectTab(MainTab.People) },
-                            onSessionExpired = onLogout,
+                            onSessionExpired = onSessionExpired,
                         )
                         MainTab.Program -> ProgramScreen(
                             token = account.token,
@@ -375,15 +381,16 @@ internal fun MainExperience(
     meetingPerson?.let { person ->
         MeetingDialog(
             token = account.token,
-            person = person,
+            peerId = person.first, peerName = person.second,
             onDismiss = { meetingPerson = null },
             onOpenMeetings = { section ->
                 meetingPerson = null
+                chatWith = null
                 selectedPerson = null
                 meetingSection = section
                 selectTab(MainTab.Meetings)
             },
-            onSessionExpired = onLogout,
+            onSessionExpired = onSessionExpired,
         )
     }
 }
@@ -816,8 +823,9 @@ private fun ProfileScreen(
     account: AccountSession,
     onBack: () -> Unit,
     onLogout: () -> Unit,
+    onLogoutAll: () -> Unit,
     onEditProfile: () -> Unit,
-    onDeleteAccount: () -> Unit,
+    onDeleteAccount: (String, Boolean) -> Unit,
     saving: Boolean,
     error: String?,
     onChange: (ContactVisibility, ContactVisibility) -> Unit,
@@ -843,13 +851,39 @@ private fun ProfileScreen(
                     }
                 }
             }
-            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(17.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { Text("Настройки", fontWeight = FontWeight.Bold, color = Ink); SettingsRow(Icons.Default.NotificationsNone, "Уведомления"); SettingsRow(Icons.Default.Security, "Конфиденциальность"); SettingsRow(Icons.Default.HelpOutline, "Помощь и поддержка"); Text(account.email, color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp)); OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Выйти из аккаунта") }; TextButton(onClick = { confirmDelete = true }, modifier = Modifier.fillMaxWidth()) { Text("Удалить аккаунт", color = Color(0xFFB2473E)) } } }
+            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(17.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { Text("Настройки", fontWeight = FontWeight.Bold, color = Ink); SettingsRow(Icons.Default.NotificationsNone, "Уведомления"); if (account.policyVersion > 0) PasswordSettings(account); SettingsRow(Icons.Default.HelpOutline, "Помощь и поддержка"); Text(account.email, color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp)); OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Выйти на этом устройстве") }; TextButton(onClick = onLogoutAll, modifier = Modifier.fillMaxWidth()) { Text("Выйти на всех устройствах") }; TextButton(onClick = { confirmDelete = true }, modifier = Modifier.fillMaxWidth()) { Text("Удалить аккаунт", color = Color(0xFFB2473E)) } } }
         }
+        var password by remember(account.id, confirmDelete) { mutableStateOf("") }
+        val scope = rememberCoroutineScope()
+        var byCode by remember(confirmDelete) { mutableStateOf(false) }
+        var codeInfo by remember(confirmDelete) { mutableStateOf("") }
         if (confirmDelete) AlertDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text("Удалить аккаунт?") },
-            text = { Text("Анкета и учётная запись будут удалены. Это действие нельзя отменить.") },
-            confirmButton = { TextButton(onClick = { confirmDelete = false; onDeleteAccount() }) { Text("Удалить", color = Color(0xFFB2473E)) } },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Анкета и учётная запись будут удалены. Это действие нельзя отменить.")
+                    if (account.policyVersion > 0) {
+                        TextButton(onClick = {
+                            scope.launch {
+                                try {
+                                    AccountApi.deleteCode(account.token)
+                                    byCode = true
+                                    password = ""
+                                    codeInfo = "Введите код удаления из письма."
+                                } catch (e: Exception) { codeInfo = e.message.orEmpty() }
+                            }
+                        }) { Text("Получить код удаления") }
+                        if (codeInfo.isNotEmpty()) Text(codeInfo)
+                    }
+                    OutlinedTextField(password, { password = it }, label = { Text(if (byCode) "Код удаления" else "Текущий пароль") },
+                        singleLine = true,
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Password),
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+                }
+            },
+            confirmButton = { TextButton(enabled = password.isNotEmpty(), onClick = { onDeleteAccount(password, byCode); password = ""; confirmDelete = false }) { Text("Удалить", color = Color(0xFFB2473E)) } },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Отмена") } }
         )
     }
@@ -857,7 +891,7 @@ private fun ProfileScreen(
 @Composable private fun ProfileField(label: String, value: String) { Column { Text(label.uppercase(), fontSize = 9.sp, color = Muted, fontWeight = FontWeight.Bold, letterSpacing = 1.sp); Text(value, Modifier.padding(top = 3.dp), color = Ink, fontSize = 13.sp) } }
 @Composable private fun SettingsRow(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String) { Row(Modifier.fillMaxWidth().clickable {}.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) { Icon(icon, null, tint = Teal, modifier = Modifier.size(20.dp)); Text(label, Modifier.weight(1f).padding(start = 11.dp), color = Ink, fontSize = 13.sp); Icon(Icons.Default.ChevronRight, null, tint = Muted, modifier = Modifier.size(18.dp)) } }
 
-@Composable private fun NotificationsScreen(onBack: () -> Unit) { Column(Modifier.fillMaxSize()) { ScreenTitle("Уведомления", "Всё важное в одном месте", trailing = { IconButton(onClick = onBack) { Icon(Icons.Default.Close, "Закрыть") } }); listOf("Новая сессия добавлена в программу").forEachIndexed { i, text -> Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp), shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Row(Modifier.padding(15.dp), verticalAlignment = Alignment.CenterVertically) { Icon(listOf(Icons.Default.Campaign)[i], null, tint = Teal); Column(Modifier.padding(start = 11.dp)) { Text(text, color = Ink, fontSize = 13.sp); Text("Вчера", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(top = 4.dp)) } } } } } }
+
 
 @Composable internal fun EmptyState(title: String, text: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onAction: (() -> Unit)? = null) { Column(Modifier.fillMaxWidth().padding(horizontal = 30.dp).padding(top = 54.dp), horizontalAlignment = Alignment.CenterHorizontally) { Box(Modifier.size(66.dp).clip(CircleShape).background(Mint), Alignment.Center) { Icon(icon, null, tint = Teal, modifier = Modifier.size(30.dp)) }; Text(title, Modifier.padding(top = 15.dp), fontWeight = FontWeight.Bold, color = Ink, fontSize = 17.sp); Text(text, Modifier.padding(top = 6.dp), color = Muted, fontSize = 13.sp, lineHeight = 19.sp); if (onAction != null) Button(onClick = onAction, Modifier.padding(top = 16.dp), shape = RoundedCornerShape(12.dp)) { Text("Найти участников") } } }
 @Composable private fun Avatar(initials: String, color: Color, size: Int) { Box(Modifier.size(size.dp).clip(CircleShape).background(color), contentAlignment = Alignment.Center) { Text(initials, fontSize = (size / 3.3).sp, color = Ink, fontWeight = FontWeight.Bold) } }

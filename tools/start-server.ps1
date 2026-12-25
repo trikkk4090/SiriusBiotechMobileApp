@@ -28,6 +28,26 @@ function Start-GmailUplink {
 }
 
 try {
+    $names = @('server-config/postgres-owner', 'server-config/postgres-password')
+    if (-not ((Test-Path $names[0]) -and (Test-Path $names[1]))) {
+        $volumes = docker volume ls --format '{{.Name}}'
+        if ($LASTEXITCODE -or ($volumes -contains 'sirius-main_postgres-data') -or (Test-Path $names[0]) -or (Test-Path $names[1])) {
+            throw 'PostgreSQL credentials missing. Restore the two original server-config files.'
+        }
+        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try {
+            foreach ($path in $names) {
+                $bytes = New-Object byte[] 32
+                $rng.GetBytes($bytes)
+                $value = [BitConverter]::ToString($bytes).Replace('-', '')
+                [IO.File]::WriteAllText((Join-Path $PWD $path), $value)
+            }
+        } finally { $rng.Dispose() }
+    }
+    if ((Test-Path 'server-config/server.env') -and !(Test-Path 'server-config/public/server.env')) {
+        New-Item -ItemType Directory -Force 'server-config/public' | Out-Null
+        Copy-Item -LiteralPath 'server-config/server.env' -Destination 'server-config/public/server.env'
+    }
     if (Test-Path -LiteralPath 'backend/data/panel-code.dpapi') {
         if (-not (Test-Path -LiteralPath 'backend/.env')) { throw 'Missing backend/.env for the private installation.' }
         # Only the DPAPI value tied to this Windows user and organizer belongs here.
@@ -55,14 +75,11 @@ try {
     $port = if ($env:SIRIUS_MAIN_PORT) { $env:SIRIUS_MAIN_PORT } else { '8080' }
     Write-Output "API         http://localhost:$port/health"
     Write-Output "Emulator    10.0.2.2:$port"
-    Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.HardwareInterface } |
-        ForEach-Object { Write-Output ("Phone       " + $_.IPv4Address.IPAddress + ":" + $port + "  " + $_.InterfaceAlias) }
+    Write-Output "USB         adb reverse tcp:$port tcp:$port"
     $health = Invoke-RestMethod "http://127.0.0.1:$port/health" -TimeoutSec 10
-    if ($health.content -eq 'local') {
-        $admin = if ($env:SIRIUS_MAIN_ADMIN_PORT) { $env:SIRIUS_MAIN_ADMIN_PORT } else { '8082' }
-        Write-Output "Admin       http://localhost:$admin"
-        Write-Output 'Local admin key: docker compose -f compose.main.yaml exec api cat /app/data/admin-key'
-    }
+    $admin = if ($env:SIRIUS_MAIN_ADMIN_PORT) { $env:SIRIUS_MAIN_ADMIN_PORT } else { '8082' }
+    Write-Output "Admission   http://localhost:$admin"
+    Write-Output 'Local admin key: docker compose -f compose.main.yaml exec api cat /app/data/admin-key'
     if ($health.mail -eq 'mailpit') {
         $mail = if ($env:SIRIUS_MAIN_MAIL_PORT) { $env:SIRIUS_MAIN_MAIL_PORT } else { '8026' }
         Write-Output "Local inbox http://localhost:$mail"

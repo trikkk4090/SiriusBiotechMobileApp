@@ -57,3 +57,7 @@ node_modules/
 *.jsonl
 *.csv
 *.xlsx
+
+# Server-local PostgreSQL credentials and deployment settings
+/server-config/*
+!/server-config/server.env.example

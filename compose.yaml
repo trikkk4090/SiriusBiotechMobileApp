@@ -10,6 +10,7 @@ services:
     environment:
       NODE_ENV: development
       SIRIUS_DEMO: "true"
+      ALLOW_ANY_EMAIL: "true"
       SIRIUS_DB_PATH: /app/data/expert.sqlite
       SIRIUS_LOCAL_CONTENT_TOKEN: ${SIRIUS_DEMO_ADMIN_KEY:-sirius-demo}
       SIRIUS_LOCAL_CONTENT_HOST: 0.0.0.0
@@ -19,7 +20,7 @@ services:
     volumes:
       - stand-data:/app/data
     ports:
-      - "${SIRIUS_API_BIND:-0.0.0.0}:${SIRIUS_API_PORT:-18080}:8080"
+      - "127.0.0.1:${SIRIUS_API_PORT:-18080}:8080"
       - "127.0.0.1:${SIRIUS_ADMIN_PORT:-8081}:8081"
     healthcheck:
       test: ["CMD", "node", "demo/health.mjs"]

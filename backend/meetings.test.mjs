@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { scryptSync, createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -27,7 +27,7 @@ test('meeting requests reserve a table and both participants until declined or c
   async function start() {
     server = spawn(process.execPath, ['server.mjs'], {
       cwd: import.meta.dirname, windowsHide: true,
-      env: { HOST: '127.0.0.1', PORT: '0', SIRIUS_DB_PATH: path, SIRIUS_MEETING_DATES: date, SIRIUS_MEETING_TABLES: '04,12' },
+      env: { ALLOW_ANY_EMAIL: 'true', NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', SIRIUS_DB_PATH: path, SIRIUS_MEETING_DATES: date, SIRIUS_MEETING_TABLES: '04,12' },
     });
     const [line] = await once(server.stdout, 'data');
     const port = line.toString().match(/http:\/\/localhost:(\d+)/)[1];
@@ -156,7 +156,13 @@ test('meeting requests reserve a table and both participants until declined or c
 
   const deletion = await book(from, forPeer(to, slot.startsAt));
   assert.equal(deletion.status, 201);
-  assert.equal((await api('/users/me/delete', from, 'POST')).status, 200);
+  const passwordDb = new DatabaseSync(path);
+  passwordDb.prepare("UPDATE users SET password_salt='test',password_hash=? WHERE id=?").run(scryptSync('test-password', 'test', 64).toString('hex'), from.id);
+  passwordDb.close();
+  assert.equal((await api('/users/me/delete', from, 'POST')).status, 403);
+  assert.equal((await api('/users/me/delete', from, 'POST', { password: 'wrong' })).status, 403);
+  assert.equal((await list(to)).at(-1).status, 'pending');
+  assert.equal((await api('/users/me/delete', from, 'POST', { password: 'test-password' })).status, 200);
   assert.equal((await list(to)).at(-1).status, 'cancelled');
   assert.deepEqual((await slots(other.from, other.to))[0].tables, ['04', '12']);
 });

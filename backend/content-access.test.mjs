@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { scryptSync, createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,9 +19,16 @@ const participant = { Authorization: 'Bearer fake-participant-token' };
 async function startBackend(t, settings = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'sirius-content-'));
   const dbPath = join(dir, 'test.sqlite');
+  const roster = join(dir, 'emails.txt');
+  writeFileSync(roster, 'user@example.test\nother@example.test');
+  if (settings.operators) {
+    settings.SIRIUS_CONTENT_OPERATORS_FILE = join(dir, 'operators.json');
+    writeFileSync(settings.SIRIUS_CONTENT_OPERATORS_FILE, JSON.stringify(settings.operators));
+    delete settings.operators;
+  }
   const server = spawn(process.execPath, ['server.mjs'], {
     cwd: import.meta.dirname, windowsHide: true,
-    env: { HOST: '127.0.0.1', PORT: '0', NODE_ENV: 'development', SIRIUS_DB_PATH: dbPath, ...settings },
+    env: { ALLOWED_EMAILS_FILE: roster, HOST: '127.0.0.1', PORT: '0', NODE_ENV: 'development', SIRIUS_DB_PATH: dbPath, ...settings },
   });
   t.after(async () => {
     if (server.exitCode === null && server.signalCode === null) {
@@ -37,9 +44,9 @@ async function startBackend(t, settings = {}) {
   for await (const line of lines) {
     mobilePort ??= line.match(/Sirius API listening on 127\.0\.0\.1:(\d+)/)?.[1];
     adminPort ??= line.match(/Local content admin API listening on http:\/\/127\.0\.0\.1:(\d+)/)?.[1];
-    if (mobilePort && (adminPort || !settings.SIRIUS_LOCAL_CONTENT_TOKEN)) break;
+    if (mobilePort && (adminPort || !(settings.SIRIUS_LOCAL_CONTENT_TOKEN || settings.SIRIUS_CONTENT_OPERATORS_FILE))) break;
   }
-  assert.ok(mobilePort && (adminPort || !settings.SIRIUS_LOCAL_CONTENT_TOKEN), 'Backend listeners did not start');
+  assert.ok(mobilePort && (adminPort || !(settings.SIRIUS_LOCAL_CONTENT_TOKEN || settings.SIRIUS_CONTENT_OPERATORS_FILE)), 'Backend listeners did not start');
 
   const db = new DatabaseSync(dbPath);
   try {
@@ -92,7 +99,8 @@ test('favorites follow the signed-in participant across sessions and stay out of
   await change(secondDevice, 'DELETE');
   assert.deepEqual(await program(participant), []);
   assert.deepEqual(await program(other), [sessionId]);
-  assert.equal((await fetch(mobile + '/api/v1/users/me/delete', { method: 'POST', headers: other })).status, 200);
+  db.prepare("UPDATE users SET password_salt='test',password_hash=? WHERE id='other'").run(scryptSync('test-password', 'test', 64).toString('hex'));
+  assert.equal((await fetch(mobile + '/api/v1/users/me/delete', { method: 'POST', headers: other, body: JSON.stringify({password:'test-password'}) })).status, 200);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM program_favorites').get().count, 0);
 });
 
@@ -217,4 +225,19 @@ test('local content administration is available only on its separate listener wi
   assert.ok(sessions.every(session => !('organizerCode' in session)));
   assert.deepEqual(sessions.slice(1), [{ id, title: 'Local session', date: '2027-01-01',
     startTime: '10:00', endTime: '', room: '', description: '', speakers: ['Speaker'], speaker: '' }]);
+});
+
+test('audit identifies editors by authenticated credential and enforces read-only role', async t => {
+  const credential = (key, role = 'editor') => ({ role, sha256: createHash('sha256').update(key).digest('hex') });
+  const {admin,dbPath} = await startBackend(t, {SIRIUS_LOCAL_CONTENT_PORT:'0', operators:{
+    alice:credential('one'), bob:credential('two'), observer:credential('three','reader')
+  }});
+  const publish = token => fetch(admin+'/admin/api/posts',{method:'POST',headers:{Authorization:'Bearer '+token},
+    body:JSON.stringify({title:'Test',actor_id:'fake'})});
+  for (const key of ['one','two']) assert.equal((await publish(key)).status,201);
+  assert.equal((await publish('three')).status,403);
+  const db = new DatabaseSync(dbPath);
+  try {
+    assert.deepEqual(db.prepare('SELECT actor_id FROM admin_audit_log ORDER BY id').all().map(x=>x.actor_id),['alice','bob']);
+  } finally { db.close(); }
 });

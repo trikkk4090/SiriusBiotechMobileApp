@@ -31,7 +31,7 @@ class MailTests(unittest.TestCase):
         self.assertEqual(message['From'].addresses[0].addr_spec, 'app@example.test')
         self.assertTrue(message['Date'])
         self.assertTrue(message['Message-ID'].endswith('@example.test>'))
-        self.assertIn('регистрации', message['Subject'])
+        self.assertIn('входа', message['Subject'])
         self.assertIn('123456', message.get_content())
         self.assertNotIn('123456', message['Subject'])
         client.close.assert_called_once()
@@ -45,6 +45,14 @@ class MailTests(unittest.TestCase):
         message = client.send_message.call_args.args[0]
         self.assertIn('сброса пароля', message['Subject'])
         self.assertIn('654321', message.get_content())
+
+    @patch('mail.smtplib.SMTP_SSL')
+    def test_deletion(self, smtp):
+        send_mail('person@example.test', 'delete', '415263')
+        message = smtp.return_value.send_message.call_args.args[0]
+        self.assertIn('удаления аккаунта', message['Subject'])
+        self.assertIn('415263', message.get_content())
+        self.assertNotIn('415263', message['Subject'])
 
     def test_plaintext_rejected(self):
         os.environ['SMTP_SECURITY'] = 'none'

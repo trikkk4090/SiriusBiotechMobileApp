@@ -30,10 +30,10 @@ export function rank(profiles, id, excluded) {
   return matches.sort((a, b) => b.score - a.score || a.candidateId.localeCompare(b.candidateId)).slice(0, 5);
 }
 
-export function createRecommendations(db, onChange = () => {}) {
-  const active = db.prepare(`SELECT p.user_id,p.category,p.interests_json,p.about FROM profiles p
+export function createRecommendations(db, onChange = () => {}, source = null) {
+  const active = db?.prepare(`SELECT p.user_id,p.category,p.interests_json,p.about FROM profiles p
     JOIN users u ON p.user_id=u.id WHERE p.completed=1 AND u.account_status='active'`);
-  const booked = db.prepare(`SELECT CASE WHEN requester_id=? THEN recipient_id ELSE requester_id END AS peer
+  const booked = db?.prepare(`SELECT CASE WHEN requester_id=? THEN recipient_id ELSE requester_id END AS peer
     FROM meetings WHERE (requester_id=? OR recipient_id=?) AND status IN ('pending','confirmed') AND starts_at>?`);
   const enabled = process.env.SIRIUS_AI === 'true';
   let profiles = new Map();
@@ -56,7 +56,7 @@ export function createRecommendations(db, onChange = () => {}) {
 
   function refresh() {
     const next = new Map();
-    for (const row of active.all()) {
+    for (const row of source ? source() : active.all()) {
       const interests = JSON.parse(row.interests_json).map(t => redact(t).slice(0, 120)).filter(Boolean);
       const text = [...interests, redact(row.about)].filter(Boolean).join('\n').slice(0, 2500);
       const old = profiles.get(row.user_id);
@@ -113,9 +113,9 @@ export function createRecommendations(db, onChange = () => {}) {
   return {
     refresh,
     status: () => state === 'ready' && batch ? 'indexing' : state,
-    forUser(id) {
-      refresh();
-      const excluded = new Set(booked.all(id, id, id, new Date().toISOString()).map(r => r.peer));
+    forUser(id, omit) {
+      if (!source) refresh();
+      const excluded = omit ?? new Set(booked.all(id, id, id, new Date().toISOString()).map(r => r.peer));
       return { model: this.status(), recommendations: rank(profiles, id, excluded) };
     },
     close() { worker?.kill(); },

@@ -25,12 +25,12 @@ internal data class MeetingSlot(val startsAt: String, val tables: List<String>) 
 internal data class MeetingAvailability(val slots: List<MeetingSlot>, val durationMinutes: Int, val pendingMeeting: Meeting?)
 
 internal enum class MeetingStatus(val label: String) {
-    Pending("Ожидает ответа"), Confirmed("Подтверждена"), Declined("Отклонена"),
-    Cancelled("Отменена"), Expired("Время истекло"),
+    Pending("Возможная встреча"), Confirmed("Принята"), Declined("Отклонена"),
+    Completed("Завершена"), Withdrawn("Отозвана"), Cancelled("Отменена"), Expired("Время истекло"),
 }
 
 internal enum class MeetingAction(val endpoint: String) {
-    Accept("accept"), Decline("decline"), Cancel("cancel"),
+    Withdraw("withdraw"), Accept("accept"), Decline("decline"), Cancel("cancel"),
 }
 
 internal enum class MeetingSection(val label: String, val emptyMessage: String) {
@@ -51,6 +51,10 @@ internal data class Meeting(
     val tableId: String,
     val topic: String,
     val status: MeetingStatus,
+    val version: Int = 1,
+    val message: String = "",
+    val reason: String = "",
+    val changedAt: String = "",
 ) {
     val initials get() = peerName.split(' ').mapNotNull { it.firstOrNull() }.take(2).joinToString("")
     val dateTimeLabel: String get() = startsAt.atZone(meetingZone).format(meetingDateTime)
@@ -69,6 +73,7 @@ internal data class Meeting(
                 peer.getBoolean("hasAvatar"), Instant.parse(json.getString("startsAt")),
                 json.getString("tableId"), json.getString("topic"),
                 MeetingStatus.valueOf(json.getString("status").replaceFirstChar { it.uppercaseChar() }),
+                json.optInt("version", 1), json.optString("message"), json.optString("reason"), json.optString("changedAt"),
             )
         }
     }

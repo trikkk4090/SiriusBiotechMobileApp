@@ -170,6 +170,7 @@ internal fun ChatScreen(
     accountId: String,
     repository: ChatRepository,
     syncError: String?,
+    onMeet: () -> Unit,
     onBack: () -> Unit,
     onSessionExpired: () -> Unit,
 ) {
@@ -349,6 +350,7 @@ internal fun ChatScreen(
                 Text(peer.name, color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 if (peer.organization.isNotBlank()) Text(peer.organization, color = Muted, fontSize = 11.sp)
             }
+            androidx.compose.material3.TextButton(onClick = onMeet) { Text("Встреча") }
         }
         (cacheError ?: syncError)?.let { ChatStatus(it) }
         if (page == null && cacheError == null) LinearProgressIndicator(Modifier.fillMaxWidth())

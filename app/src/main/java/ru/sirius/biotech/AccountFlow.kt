@@ -99,6 +99,12 @@ data class AccountSession(
     val phone: String = "",
     val emailVisibility: ContactVisibility = ContactVisibility.Nobody,
     val phoneVisibility: ContactVisibility = ContactVisibility.Nobody,
+    val hasPassword: Boolean = false,
+    val policy: String = "",
+    val retention: String = "",
+    val policyVersion: Int = 0,
+    val profileSaved: Boolean = false,
+    val consentRequired: Boolean = false,
     val profileComplete: Boolean = false,
     val avatarBytes: ByteArray? = null
 )
@@ -120,7 +126,7 @@ internal data class ProgramSession(
     }
 }
 
-private object SessionStore {
+internal object SessionStore {
     private val lock = Any()
     private fun key(): SecretKey = synchronized(lock) {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -137,15 +143,21 @@ private object SessionStore {
             .put("interests", JSONArray(account.interests)).put("about", account.about).put("phone", account.phone)
             .put("emailVisibility", account.emailVisibility.value).put("phoneVisibility", account.phoneVisibility.value)
         val user = JSONObject().put("id", account.id).put("email", account.email)
+            .put("hasPassword", account.hasPassword).put("policy", account.policy)
+            .put("retention", account.retention).put("policyVersion", account.policyVersion)
+            .put("consentRequired", account.consentRequired)
             .put("profileComplete", account.profileComplete).put("profile", profile)
         val payload = JSONObject().put("token", account.token).put("user", user)
+        write(context, "token", payload)
+    }
+    private fun write(context: Context, field: String, payload: JSONObject) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
         val encrypted = cipher.iv + cipher.doFinal(payload.toString().toByteArray(Charsets.UTF_8))
         context.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE).edit()
-            .putString("token", Base64.encodeToString(encrypted, Base64.NO_WRAP)).apply()
+            .putString(field, Base64.encodeToString(encrypted, Base64.NO_WRAP)).apply()
     }
-    fun read(context: Context): JSONObject? = runCatching {
-        val packed = context.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE).getString("token", null) ?: return null
+    fun read(context: Context, field: String = "token"): JSONObject? = runCatching {
+        val packed = context.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE).getString(field, null) ?: return null
         val bytes = Base64.decode(packed, Base64.NO_WRAP)
         val iv = bytes.copyOfRange(0, 12)
         val cipherText = bytes.copyOfRange(12, bytes.size)
@@ -155,6 +167,15 @@ private object SessionStore {
         }
         if (payload.startsWith("{")) JSONObject(payload) else JSONObject().put("token", payload)
     }.getOrNull()
+    suspend fun cachedMeetings(context: Context, token: String) = withContext(Dispatchers.IO) {
+        read(context, "schedule")?.takeIf { it.optString("token") == token }
+    }
+    suspend fun saveMeetings(context: Context, token: String, rows: JSONArray) = withContext(Dispatchers.IO) {
+        if (read(context)?.optString("token") == token) {
+            write(context, "schedule", JSONObject().put("token", token)
+                .put("at", System.currentTimeMillis()).put("meetings", rows))
+        }
+    }
     fun clear(context: Context) { context.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE).edit().clear().apply() }
 }
 
@@ -244,6 +265,9 @@ internal object AccountApi {
             positionStatus = profile?.optString("positionStatus").orEmpty(), category = profile?.optString("category").orEmpty(),
             interests = profile?.optJSONArray("interests")?.let { array -> (0 until array.length()).map { array.optString(it) } }.orEmpty(),
             about = profile?.optString("about").orEmpty(), profileComplete = user.optBoolean("profileComplete"),
+            hasPassword = user.optBoolean("hasPassword", true), policy = user.optString("policy"),
+            retention = user.optString("retention"), policyVersion = user.optInt("policyVersion"),
+            consentRequired = user.optBoolean("consentRequired"), profileSaved = user.optBoolean("profileSaved"),
             phone = profile?.optString("phone").orEmpty(),
             emailVisibility = ContactVisibility.parse(profile?.optString("emailVisibility")),
             phoneVisibility = ContactVisibility.parse(profile?.optString("phoneVisibility")),
@@ -324,13 +348,17 @@ internal object AccountApi {
             }
         }
 
-    suspend fun meetings(token: String): List<Meeting> = withContext(Dispatchers.Default) {
+    suspend fun meetings(token: String, context: Context): List<Meeting> = withContext(Dispatchers.Default) {
         val rows = request("api/v1/meetings", token = token).getJSONArray("meetings")
-        List(rows.length()) { Meeting.fromJson(rows.getJSONObject(it)) }
+        val items = List(rows.length()) { Meeting.fromJson(rows.getJSONObject(it)) }
+        try { SessionStore.saveMeetings(context, token, rows) }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { /* A local cache failure cannot invalidate a server response. */ }
+        items
     }
 
-    suspend fun meetingAvailability(token: String, peerId: String): MeetingAvailability = withContext(Dispatchers.Default) {
-        val result = request("api/v1/meetings/availability?peerId=$peerId", token = token)
+    suspend fun meetingAvailability(token: String, peerId: String, editing: Long? = null): MeetingAvailability = withContext(Dispatchers.Default) {
+        val result = request("api/v1/meetings/availability?peerId=$peerId&editing=${editing ?: 0}", token = token)
         val rows = result.getJSONArray("slots")
         val slots = List(rows.length()) { index ->
             val row = rows.getJSONObject(index)
@@ -347,14 +375,38 @@ internal object AccountApi {
         tableId: String,
         topic: String,
         clientId: String,
+        message: String,
+        counter: Meeting?,
     ): Meeting {
         val body = JSONObject().put("peerId", peerId).put("startsAt", slot.startsAt).put("tableId", tableId)
             .put("topic", topic).put("clientId", clientId)
-        return Meeting.fromJson(request("api/v1/meetings", "POST", body, token).getJSONObject("meeting"))
+            .put("message", message).put("version", counter?.version)
+        val path = if (counter == null) "api/v1/meetings" else "api/v1/meetings/${counter.id}/counter"
+        return Meeting.fromJson(request(path, "POST", body, token).getJSONObject("meeting"))
     }
 
-    suspend fun changeMeeting(token: String, id: Long, action: MeetingAction): Meeting =
-        Meeting.fromJson(request("api/v1/meetings/$id/${action.endpoint}", "POST", token = token).getJSONObject("meeting"))
+    suspend fun changeMeeting(token: String, m: Meeting, action: MeetingAction, reason: String): Meeting {
+        val endpoint = if (BuildConfig.BUILD_TYPE == "expert" && action == MeetingAction.Withdraw) "cancel" else action.endpoint
+        val body = JSONObject().put("version", m.version).put("reason", reason)
+            .put("clientId", java.util.UUID.randomUUID().toString())
+        return Meeting.fromJson(request("api/v1/meetings/${m.id}/$endpoint", "POST", body, token).getJSONObject("meeting"))
+    }
+
+    suspend fun personal(token: String, starts: String? = null, close: Boolean = false): JSONObject {
+        val body = starts?.let { JSONObject().put("starts", JSONArray().put(it)).put("close", close) }
+        return request("api/v1/meetings/personal", if (body == null) "GET" else "PUT", body, token)
+    }
+
+    suspend fun notices(token: String) = request("api/v1/notices", token = token).getJSONArray("notices")
+
+    suspend fun password(token: String, current: String, next: String, repeat: String) {
+        request("api/v1/users/me/password", "POST", JSONObject().put("currentPassword", current)
+            .put("newPassword", next).put("repeat", repeat), token)
+    }
+
+    suspend fun deleteCode(token: String) {
+        request("api/v1/users/me/delete-code", "POST", JSONObject(), token, responseTimeout = 30_000)
+    }
 
     suspend fun checkConnection() {
         if (!request("health").optBoolean("ok")) {
@@ -363,7 +415,7 @@ internal object AccountApi {
     }
 
     suspend fun register(email: String, password: String): String {
-        val result = request("api/v1/auth/register", "POST", JSONObject().put("email", email).put("password", password), responseTimeout = 30_000)
+        val result = request("api/v1/auth/register", "POST", JSONObject().put("email", email).apply { if (BuildConfig.BUILD_TYPE == "expert") put("password", password) }, responseTimeout = 30_000)
         return result.optString("message")
     }
     suspend fun verify(email: String, code: String): AccountSession = sessionFrom(request("api/v1/auth/verify-email", "POST", JSONObject().put("email", email).put("code", code)))
@@ -376,8 +428,8 @@ internal object AccountApi {
         val result = request("api/v1/auth/reset/request", "POST", JSONObject().put("email", email), responseTimeout = 30_000)
         return result.optString("message")
     }
-    suspend fun confirmReset(email: String, code: String, newPassword: String) {
-        request("api/v1/auth/reset/confirm", "POST", JSONObject().put("email", email).put("code", code).put("newPassword", newPassword))
+    suspend fun confirmReset(email: String, code: String, newPassword: String, repeat: String) {
+        request("api/v1/auth/reset/confirm", "POST", JSONObject().put("email", email).put("code", code).put("newPassword", newPassword).put("repeat", repeat))
     }
     suspend fun participantAvatar(token: String, id: String): ByteArray = withContext(Dispatchers.IO) {
         val connection = URL("${baseUrl}api/v1/participants/${id.substringBefore('?')}/avatar").openConnection() as HttpURLConnection
@@ -481,12 +533,12 @@ internal object AccountApi {
         // groupBy preserves the chronological order of the sorted sessions.
         Program(sessions.groupBy(ProgramSession::date), favoriteIds(response))
     }
-    suspend fun saveProfile(account: AccountSession, fullName: String, organization: String, position: String, category: String, interests: List<String>, about: String, phone: String, avatarBytes: ByteArray?): AccountSession = withContext(Dispatchers.Default) {
+    suspend fun saveProfile(account: AccountSession, fullName: String, organization: String, position: String, category: String, interests: List<String>, about: String, phone: String, avatarBytes: ByteArray?, draft: Boolean = false): AccountSession = withContext(Dispatchers.Default) {
         val body = JSONObject().put("fullName", fullName).put("organization", organization).put("positionStatus", position)
             .put("category", category).put("interests", JSONArray(interests)).put("about", about).put("phone", phone)
             .put("avatarBase64", avatarBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: JSONObject.NULL)
-            .put("avatarMimeType", "image/jpeg")
-        sessionFrom(request("api/v1/users/me/profile", "PUT", body, account.token).put("token", account.token))
+            .put("avatarMimeType", "image/jpeg").put("acceptedVersion", account.policyVersion)
+        sessionFrom(request(if (draft) "api/v1/users/me/draft" else "api/v1/users/me/profile", "PUT", body, account.token).put("token", account.token))
     }
     suspend fun saveVisibility(token: String, email: ContactVisibility, phone: ContactVisibility) {
         val body = JSONObject().put("emailVisibility", email.value).put("phoneVisibility", phone.value)
@@ -498,8 +550,8 @@ internal object AccountApi {
         return listOf(result.optString("email"), result.optString("phone")).filter(String::isNotBlank)
     }
 
-    suspend fun logout(token: String) { request("api/v1/auth/logout", "POST", JSONObject(), token) }
-    suspend fun deleteAccount(token: String) { request("api/v1/users/me/delete", "POST", JSONObject(), token) }
+    suspend fun logout(token: String, all: Boolean) { request(if (all) "api/v1/auth/logout-all" else "api/v1/auth/logout", "POST", JSONObject(), token) }
+    suspend fun deleteAccount(token: String, password: String, byCode: Boolean) { request("api/v1/users/me/delete", "POST", JSONObject().put(if (byCode) "code" else "password", password), token) }
 }
 
 private fun compressAvatar(context: Context, uri: Uri): ByteArray {
@@ -597,11 +649,36 @@ fun AccountRoot() {
         catch (_: Exception) { connectionError = CONNECTION_ERROR }
         finally { loading = false }
     }
-    val logout: () -> Unit = {
-        val current = account
+    var accountError by remember { mutableStateOf<String?>(null) }
+    var endingSession by remember { mutableStateOf(false) }
+    fun clearSession() {
+        SessionStore.clear(context)
+        account = null
+        editingProfile = false
+        accountError = null
+        connectionError = null
+    }
+    fun logout(all: Boolean) {
+        val current = account ?: return
+        if (endingSession) return
+        endingSession = true
         scope.launch {
-            if (current != null) runCatching { AccountApi.logout(current.token) }
-            SessionStore.clear(context); account = null; editingProfile = false
+            try {
+                AccountApi.logout(current.token, all)
+                if (account?.token == current.token) clearSession()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (account?.token != current.token) return@launch
+                if ((error as? ApiException)?.status == 401) {
+                    clearSession()
+                    if (all) connectionError = "Сеанс истёк. Для выхода на остальных устройствах войдите снова."
+                } else {
+                    accountError = "Сервер не подтвердил выход. Проверьте соединение и повторите выход."
+                }
+            } finally {
+                endingSession = false
+            }
         }
     }
     val loader = remember(account?.token) { AvatarLoader(account?.token.orEmpty()) }
@@ -615,28 +692,42 @@ fun AccountRoot() {
                         SessionStore.save(context, updated)
                         account = updated
                         editingProfile = false
-                    }, onLogout = logout, onCancel = { editingProfile = false }
+                    }, onLogout = { logout(false) }, onCancel = { editingProfile = false }
                 )
-                else -> MainExperience(account = account!!, onLogout = logout, onEditProfile = { editingProfile = true },
+                else -> MainExperience(account = account!!, onLogout = { logout(false) }, onLogoutAll = { logout(true) }, onSessionExpired = { clearSession() }, onEditProfile = { editingProfile = true },
                     onVisibilitySaved = { updated ->
                         if (account?.token == updated.token) {
                             account = updated
                             SessionStore.save(context, updated)
                         }
                     },
-                    onDeleteAccount = {
-                    val current = account
-                    scope.launch {
-                        try {
-                            if (current != null) {
-                                AccountApi.deleteAccount(current.token)
-                                try { ChatRepository.removeAccount(context, current.id) }
-                                finally { SessionStore.clear(context); account = null; editingProfile = false }
+                    onDeleteAccount = { password, byCode ->
+                        val current = account
+                        if (current != null && !endingSession) {
+                            endingSession = true
+                            scope.launch {
+                                try {
+                                    AccountApi.deleteAccount(current.token, password, byCode)
+                                    clearSession()
+                                    ChatRepository.removeAccount(context, current.id)
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (error: Exception) {
+                                    if ((error as? ApiException)?.status == 401) clearSession()
+                                    else accountError = (error as? ApiException)?.message
+                                        ?: "Не удалось подтвердить удаление. Проверьте соединение."
+                                } finally {
+                                    endingSession = false
+                                }
                             }
-                            SessionStore.clear(context); account = null; editingProfile = false; connectionError = null
-                        } catch (e: Exception) { connectionError = e.message ?: "Не удалось удалить аккаунт." }
-                    }
-                })
+                        }
+                    })
+            }
+            if (endingSession) AlertDialog(onDismissRequest = {}, confirmButton = {},
+                text = { Text("Ожидаем подтверждение сервера…") })
+            accountError?.let { message ->
+                AlertDialog(onDismissRequest = { accountError = null }, text = { Text(message) },
+                    confirmButton = { TextButton(onClick = { accountError = null }) { Text("Понятно") } })
             }
         }
     }
@@ -646,7 +737,11 @@ fun AccountRoot() {
 @Composable private fun AuthenticationScreen(initialError: String?, onAuthenticated: (AccountSession) -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
-    var mode by remember { mutableStateOf("login") }
+    val demo = BuildConfig.BUILD_TYPE == "expert"
+    var mode by remember { mutableStateOf(if (demo) "login" else "register") }
+    var repeat by remember { mutableStateOf("") }
+    var seconds by remember { mutableStateOf(0) }
+    LaunchedEffect(seconds) { if (seconds > 0) { kotlinx.coroutines.delay(1000); seconds-- } }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
@@ -715,8 +810,8 @@ fun AccountRoot() {
         Column(Modifier.fillMaxSize().background(Canvas).verticalScroll(rememberScrollState()).padding(horizontal = 22.dp, vertical = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Box(Modifier.size(62.dp).clip(RoundedCornerShape(20.dp)).background(Mint), Alignment.Center) { Text("S", color = Teal, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold) }
             Text("SIRIUS BIOTECH", Modifier.padding(top = 14.dp), color = Teal, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-            Text(when (mode) { "verify" -> "Подтвердите почту"; "reset-email", "reset-confirm" -> "Восстановление пароля"; "register" -> "Создать аккаунт"; else -> "С возвращением" }, Modifier.padding(top = 8.dp), color = Ink, fontSize = 25.sp, fontWeight = FontWeight.Bold)
-            Text(when (mode) { "verify" -> "Введите код, отправленный на $email"; "reset-email", "reset-confirm" -> "Восстановим доступ к вашему аккаунту"; "register" -> "Зарегистрируйтесь для участия в саммите"; else -> "Войдите, чтобы продолжить знакомство" }, Modifier.padding(top = 6.dp, bottom = 22.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 13.sp)
+            Text(when (mode) { "verify" -> "Подтвердите почту"; "reset-email", "reset-confirm" -> "Восстановление пароля"; "register" -> if (demo) "Создать аккаунт" else "По коду из письма"; else -> "По паролю" }, Modifier.padding(top = 8.dp), color = Ink, fontSize = 25.sp, fontWeight = FontWeight.Bold)
+            Text(when (mode) { "verify" -> "Введите код, отправленный на $email"; "reset-email", "reset-confirm" -> "Восстановим доступ к вашему аккаунту"; "register" -> if (demo) "Зарегистрируйтесь для участия в саммите" else "Для первого и повторного входа"; else -> "Войдите, чтобы продолжить знакомство" }, Modifier.padding(top = 6.dp, bottom = 22.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 13.sp)
             if (AccountApi.canSelectServer && !codeMode) {
                 var address by remember { mutableStateOf(AccountApi.standAddress()) }
                 if (editingServer) {
@@ -759,7 +854,7 @@ fun AccountRoot() {
             }
             if (mode == "login" || mode == "register" || mode == "reset-email") {
                 OutlinedTextField(email, { email = it }, Modifier.fillMaxWidth(), label = { Text("Электронная почта") }, leadingIcon = { Icon(Icons.Default.MailOutline, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email))
-                if (mode == "login" || mode == "register") {
+                if (mode == "login" || (registerMode && demo)) {
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("Пароль") }, leadingIcon = { Icon(Icons.Default.Lock, null) }, trailingIcon = { IconButton(onClick = { passwordVisible = !passwordVisible }) { Icon(if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, if (passwordVisible) "Скрыть пароль" else "Показать пароль") } }, singleLine = true, shape = RoundedCornerShape(14.dp), visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
                     if (registerMode) Text("Не менее 12 символов. Пароль хранится только в виде стойкого хеша.", Modifier.fillMaxWidth().padding(top = 7.dp), color = Muted, fontSize = 11.sp)
@@ -769,6 +864,7 @@ fun AccountRoot() {
                 Text(if (BuildConfig.BUILD_TYPE == "expert") "Откройте на компьютере http://localhost:8025 и найдите письмо для своего адреса." else "Если письма нет во входящих, проверьте папку «Спам».", Modifier.padding(bottom = 10.dp), color = Muted, fontSize = 12.sp)
                 OutlinedTextField(code, { code = it.take(6) }, Modifier.fillMaxWidth(), label = { Text("Код из письма") }, leadingIcon = { Icon(Icons.Default.MailOutline, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 if (mode == "reset-confirm") { Spacer(Modifier.height(10.dp)); OutlinedTextField(newPassword, { newPassword = it }, Modifier.fillMaxWidth(), label = { Text("Новый пароль · от 12 символов") }, leadingIcon = { Icon(Icons.Default.Lock, null) }, trailingIcon = { IconButton(onClick = { newPasswordVisible = !newPasswordVisible }) { Icon(if (newPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, if (newPasswordVisible) "Скрыть пароль" else "Показать пароль") } }, singleLine = true, shape = RoundedCornerShape(14.dp), visualTransformation = if (newPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)) }
+                if (mode == "reset-confirm") OutlinedTextField(repeat, { repeat = it }, Modifier.fillMaxWidth(), label = { Text("Повторите пароль") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
             }
             if (info != null) Text(info!!, Modifier.fillMaxWidth().padding(top = 10.dp), color = Color(0xFFB2473E), fontSize = 12.sp)
             connectionMessage?.let { message ->
@@ -779,12 +875,12 @@ fun AccountRoot() {
             Button(onClick = {
                 when (mode) {
                     "register" -> {
-                        if (password.length < 12) { info = "Пароль должен содержать не менее 12 символов." }
-                        else perform { val result = AccountApi.register(email.trim(), password); code = ""; info = result; mode = "verify" }
+                        if (demo && password.length < 12) { info = "Пароль должен содержать не менее 12 символов." }
+                        else perform { val result = AccountApi.register(email.trim(), password); code = ""; info = result; seconds = 60; mode = "verify" }
                     }
                     "verify" -> perform { val result = AccountApi.verify(email.trim(), code); SessionStore.save(context, result); onAuthenticated(result) }
-                    "reset-email" -> perform { val result = AccountApi.requestReset(email.trim()); info = result; code = ""; mode = "reset-confirm" }
-                    "reset-confirm" -> if (newPassword.length < 12) info = "Новый пароль должен содержать не менее 12 символов." else perform { AccountApi.confirmReset(email.trim(), code, newPassword); info = "Пароль изменён. Теперь войдите с новым паролем."; password = ""; mode = "login" }
+                    "reset-email" -> perform { val result = AccountApi.requestReset(email.trim()); info = result; code = ""; seconds = 60; mode = "reset-confirm" }
+                    "reset-confirm" -> if (newPassword != repeat) info = "Пароли не совпадают." else if (newPassword.length !in 12..128) info = "Новый пароль должен содержать не менее 12 символов." else perform { AccountApi.confirmReset(email.trim(), code, newPassword, repeat); newPassword = ""; repeat = ""; info = "Пароль изменён. Теперь войдите с новым паролем."; password = ""; mode = "login" }
                     else -> perform { val result = AccountApi.login(email.trim(), password); SessionStore.save(context, result); onAuthenticated(result) }
                 }
             }, Modifier.fillMaxWidth().height(52.dp), enabled = !requestInProgress && !editingServer, shape = RoundedCornerShape(14.dp)) {
@@ -794,16 +890,16 @@ fun AccountRoot() {
             if (codeMode) TextButton(onClick = {
                 perform {
                     info = if (mode == "verify") AccountApi.resend(email.trim()) else AccountApi.requestReset(email.trim())
-                    code = ""
+                    code = ""; seconds = 60
                 }
-            }, enabled = !requestInProgress) { Text("Отправить код повторно") }
+            }, enabled = !requestInProgress && seconds == 0) { Text(if (seconds > 0) "Повторить через $seconds с" else "Отправить код повторно") }
             if (mode == "login") TextButton(onClick = { mode = "reset-email"; info = null }) { Text("Забыли пароль?") }
             if (mode == "login" || mode == "register") {
                 HorizontalDivider(Modifier.padding(vertical = 12.dp), color = Line)
-                TextButton(onClick = { mode = if (mode == "login") "register" else "login"; info = null }) { Text(if (mode == "login") "Создать аккаунт" else "Уже есть аккаунт? Войти") }
+                TextButton(onClick = { mode = if (mode == "login") "register" else "login"; info = null }) { Text(if (mode == "login") (if (demo) "Создать аккаунт" else "По коду из письма") else "По паролю") }
             }
-            if (mode == "verify" || mode == "reset-email" || mode == "reset-confirm") TextButton(onClick = { mode = "login"; info = null }) { Text("Назад ко входу") }
-            Text("Продолжая, вы используете тестовый аккаунт саммита. Регистрация в локальном режиме может быть открыта для любого адреса.", Modifier.fillMaxWidth().padding(top = 14.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 10.sp, lineHeight = 15.sp)
+            if (mode == "verify" || mode == "reset-email" || mode == "reset-confirm") TextButton(onClick = { mode = if (mode == "verify") "register" else "login"; info = null }) { Text("Назад ко входу") }
+            Text("Вход для участников саммита. Код действует 10 минут.", Modifier.fillMaxWidth().padding(top = 14.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 10.sp, lineHeight = 15.sp)
         }
         PullToRefreshDefaults.Indicator(
             state = pullState, isRefreshing = refreshing,
@@ -828,6 +924,7 @@ fun AccountRoot() {
     var expanded by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var accepted by remember(account.policyVersion) { mutableStateOf(!account.consentRequired) }
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) scope.launch {
             try { avatarBytes = withContext(Dispatchers.IO) { compressAvatar(context, uri) }; error = null }
@@ -857,12 +954,78 @@ fun AccountRoot() {
         Spacer(Modifier.height(9.dp)); OutlinedTextField(interests, { interests = it }, Modifier.fillMaxWidth(), label = { Text("Интересы") }, placeholder = { Text("Через запятую: генотерапия, инвестиции…") }, shape = RoundedCornerShape(13.dp), minLines = 2)
         Spacer(Modifier.height(9.dp)); OutlinedTextField(about, { about = it }, Modifier.fillMaxWidth(), label = { Text("О себе") }, placeholder = { Text("Опишите опыт и цель участия") }, shape = RoundedCornerShape(13.dp), minLines = 3, maxLines = 5)
         Text("* Обязательные поля. Видимость почты и телефона можно настроить в профиле.", Modifier.padding(top = 8.dp), color = Muted, fontSize = 10.sp, lineHeight = 15.sp)
+        if (account.policyVersion > 0) {
+            PasswordSettings(account)
+            Text(account.policy, color = Ink, fontSize = 13.sp)
+            Text("Срок хранения · " + account.retention.ifBlank { "не задан организатором" }, color = Muted)
+            if (account.consentRequired) Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(accepted, { accepted = it })
+                Text("Принимаю условия обработки данных")
+            }
+            if (!account.profileSaved) TextButton(enabled = !busy, onClick = {
+                busy = true
+                scope.launch {
+                    try {
+                        AccountApi.saveProfile(account, fullName, organization, position, category, interests.split(','), about, phone, null, draft = true)
+                        error = "Черновик сохранён без фотографии."
+                    } catch (e: Exception) { error = e.message } finally { busy = false }
+                }
+            }) { Text("Сохранить черновик") }
+        }
         if (error != null) Text(error!!, Modifier.padding(top = 8.dp), color = Color(0xFFB2473E), fontSize = 12.sp)
         Button(onClick = {
-            if (fullName.trim().length < 2 || organization.isBlank() || position.isBlank()) { error = "Заполните ФИО, организацию и должность или статус." }
+            if (!accepted) error = "Подтвердите согласие на обработку данных."
+            else if (fullName.trim().length < 2 || organization.isBlank() || position.isBlank()) { error = "Заполните ФИО, организацию и должность или статус." }
             else { busy = true; error = null; scope.launch { try { val updated = AccountApi.saveProfile(account, fullName.trim(), organization.trim(), position.trim(), category, interests.split(',').map(String::trim).filter(String::isNotBlank), about.trim(), phone.trim(), avatarBytes); onSaved(updated) } catch (e: Exception) { error = e.message ?: "Не удалось сохранить анкету." } finally { busy = false } } }
         }, Modifier.fillMaxWidth().padding(top = 15.dp).height(52.dp), enabled = !busy, shape = RoundedCornerShape(14.dp)) {
             if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp) else Text(if (account.profileComplete) "Сохранить изменения" else "Сохранить анкету", fontWeight = FontWeight.SemiBold)
         }
+    }
+}
+
+@Composable
+internal fun PasswordSettings(account: AccountSession) {
+    var expanded by remember { mutableStateOf(false) }
+    var hasPassword by remember(account.hasPassword) { mutableStateOf(account.hasPassword) }
+    var info by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    val label = if (hasPassword) "Изменить пароль" else "Установить пароль"
+    TextButton(onClick = { expanded = true; info = "" }) { Text(label) }
+    if (!expanded && info.isNotEmpty()) Text(info, color = Teal)
+    if (expanded) {
+        var current by remember { mutableStateOf("") }
+        var next by remember { mutableStateOf("") }
+        var repeat by remember { mutableStateOf("") }
+        var busy by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!busy) expanded = false },
+            title = { Text(label) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    if (hasPassword) OutlinedTextField(current, { current = it }, singleLine = true,
+                        label = { Text("Текущий пароль") }, visualTransformation = PasswordVisualTransformation())
+                    OutlinedTextField(next, { next = it }, singleLine = true,
+                        label = { Text("Новый пароль · 12–128 знаков") }, visualTransformation = PasswordVisualTransformation())
+                    OutlinedTextField(repeat, { repeat = it }, singleLine = true,
+                        label = { Text("Повторите пароль") }, visualTransformation = PasswordVisualTransformation())
+                    Text(info, color = MaterialTheme.colorScheme.error)
+                }
+            },
+            confirmButton = {
+                Button(enabled = !busy, onClick = {
+                    busy = true
+                    scope.launch {
+                        try {
+                            AccountApi.password(account.token, current, next, repeat)
+                            hasPassword = true
+                            info = "Пароль сохранён. Другие сеансы завершены."
+                            expanded = false
+                        } catch (e: Exception) { info = e.message ?: "Ошибка соединения" }
+                        finally { busy = false }
+                    }
+                }) { Text("Сохранить") }
+            },
+            dismissButton = { TextButton(enabled = !busy, onClick = { expanded = false; info = "" }) { Text("Назад") } }
+        )
     }
 }

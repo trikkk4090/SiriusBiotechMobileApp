@@ -21,6 +21,7 @@
 !ai/sirius/*.py
 !ai/sirius/clusters.json
 !ai/model/
+!ai/model/best.safetensors
 !ai/model/best.safetensors.part-*
 !ai/model/tokenizer/
 !ai/model/tokenizer/*.json
@@ -28,3 +29,18 @@
 !ai/model/encoder_config/
 !ai/model/encoder_config/config.json
 **/__pycache__/
+
+!check_media.py
+!pg/
+!pg/*.mjs
+!pg/*.sql
+!package.json
+!pnpm-lock.yaml
+
+!pg/*.py
+!pg/*.html
+!pg/*.js
+pg/*.test.mjs
+
+sqlite-demo.mjs
+pg/load.mjs

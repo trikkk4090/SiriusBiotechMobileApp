@@ -35,7 +35,9 @@ import java.util.UUID
 @Composable
 internal fun MeetingDialog(
     token: String,
-    person: Person,
+    peerId: String,
+    peerName: String,
+    counter: Meeting? = null,
     onDismiss: () -> Unit,
     onOpenMeetings: (MeetingSection) -> Unit,
     onSessionExpired: () -> Unit,
@@ -45,7 +47,15 @@ internal fun MeetingDialog(
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var reload by remember { mutableIntStateOf(0) }
-    var topic by rememberSaveable { mutableStateOf("") }
+    var topic by rememberSaveable { mutableStateOf(counter?.topic.orEmpty()) }
+    var note by rememberSaveable { mutableStateOf(counter?.message.orEmpty()) }
+    var favorites by remember { mutableStateOf<List<ProgramSession>?>(null) }
+    LaunchedEffect(token) {
+        try {
+            val program = AccountApi.program(token)
+            favorites = program.byDate.values.flatten().filter { it.id in program.favoriteIds }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+    }
     var date by rememberSaveable { mutableStateOf<String?>(null) }
     var start by rememberSaveable { mutableStateOf<String?>(null) }
     var table by rememberSaveable { mutableStateOf<String?>(null) }
@@ -59,11 +69,11 @@ internal fun MeetingDialog(
         sendError = null
     }
 
-    LaunchedEffect(token, person.id, reload) {
+    LaunchedEffect(token, peerId, reload) {
         loading = true
         loadError = null
         try {
-            availability = AccountApi.meetingAvailability(token, person.id)
+            availability = AccountApi.meetingAvailability(token, peerId, counter?.id)
             result = availability?.pendingMeeting
         } catch (error: CancellationException) {
             throw error
@@ -75,7 +85,7 @@ internal fun MeetingDialog(
         }
     }
 
-    val days = remember(availability) { availability?.slots.orEmpty().groupBy(MeetingSlot::date) }
+    val days = remember(availability) { availability?.slots.orEmpty().filter { it.dateTime.toInstant() != counter?.startsAt }.groupBy(MeetingSlot::date) }
     val day = days.keys.firstOrNull { it.toString() == date } ?: days.keys.firstOrNull()
     val slots = days[day].orEmpty()
     val slot = slots.firstOrNull { it.startsAt == start }
@@ -88,7 +98,7 @@ internal fun MeetingDialog(
         title = {
             Text(
                 when (saved?.status) {
-                    null -> "Запрос на встречу"
+                    null -> if (counter == null) "Запрос на встречу" else "Другое время"
                     MeetingStatus.Pending -> if (saved.outgoing) "Заявка отправлена" else "Входящая заявка"
                     else -> saved.status.label
                 },
@@ -102,6 +112,8 @@ internal fun MeetingDialog(
             ) {
                 if (saved != null) {
                     Text(saved.peerName, color = Ink)
+                    if (saved.topic.isNotBlank()) Text(saved.topic, fontWeight = FontWeight.SemiBold)
+                    if (saved.message.isNotBlank()) Text(saved.message, color = Muted)
                     Text("${saved.dateTimeLabel} · Стол ${saved.tableId}", color = Teal)
                     if (saved.status == MeetingStatus.Pending) {
                         Text(if (saved.outgoing) "Заявка ожидает ответа участника."
@@ -109,7 +121,7 @@ internal fun MeetingDialog(
                     }
                 } else {
                     val duration = availability?.durationMinutes?.let { " · $it мин" }.orEmpty()
-                    Text("${person.name}$duration", color = Muted)
+                    Text("${peerName}$duration", color = Muted)
                     if (loading || sending) LinearProgressIndicator(Modifier.fillMaxWidth())
                     loadError?.let {
                         MeetingError(it)
@@ -166,13 +178,25 @@ internal fun MeetingDialog(
                                 }
                             }
                         }
+                        if (slot != null) {
+                            if (favorites == null) Text("Пересечения с программой пока не проверены", color = Muted)
+                            favorites.orEmpty().filter { it.date == slot.date &&
+                                it.startTime.take(5) < slot.dateTime.plusMinutes(30).toLocalTime().toString() &&
+                                it.endTime.take(5) > slot.timeLabel
+                            }.forEach { Text("Совпадает с избранным · " + it.title, color = MaterialTheme.colorScheme.error) }
+                        }
                         OutlinedTextField(
                             topic,
                             { if (it.length <= MEETING_TOPIC_LIMIT && it != topic) { topic = it; editSelection() } },
-                            enabled = !sending,
-                            label = { Text("Тема (необязательно)") },
+                            enabled = !sending && counter == null,
+                            label = { Text("Тема встречи *") },
                             modifier = Modifier.fillMaxWidth(),
                             maxLines = 2,
+                        )
+                        if (counter == null && BuildConfig.BUILD_TYPE != "expert") OutlinedTextField(
+                            note, { if (it.length <= 1000) { note = it; editSelection() } },
+                            label = { Text("Сообщение (необязательно)") }, enabled = !sending,
+                            modifier = Modifier.fillMaxWidth(), maxLines = 4,
                         )
                     }
                     sendError?.let { MeetingError(it) }
@@ -184,14 +208,14 @@ internal fun MeetingDialog(
                 Button(onClick = { onOpenMeetings(saved.section) }) { Text("К встречам") }
             } else {
                 Button(
-                    enabled = slot != null && selectedTable != null && !loading && !sending && loadError == null,
+                    enabled = (counter != null || topic.isNotBlank()) && slot != null && selectedTable != null && !loading && !sending && loadError == null,
                     onClick = {
                         if (slot != null && selectedTable != null && !sending) {
                             sending = true
                             sendError = null
                             scope.launch {
                                 try {
-                                    result = AccountApi.createMeeting(token, person.id, slot, selectedTable, topic, clientId)
+                                    result = AccountApi.createMeeting(token, peerId, slot, selectedTable, topic, clientId, note, counter)
                                 } catch (error: CancellationException) {
                                     throw error
                                 } catch (error: Exception) {
@@ -226,6 +250,7 @@ internal fun MeetingsScreen(
     onSessionExpired: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val expireSession by rememberUpdatedState(onSessionExpired)
     val lock = remember(token) { Mutex() }
@@ -239,18 +264,30 @@ internal fun MeetingsScreen(
     suspend fun refresh() = lock.withLock {
         refreshing = true
         try {
-            meetings = AccountApi.meetings(token)
+            meetings = AccountApi.meetings(token, context)
             refreshError = null
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             if ((error as? ApiException)?.status == 401) expireSession()
-            else refreshError = error.meetingMessage("Не удалось обновить встречи.")
+            else {
+                val saved = if (error is java.io.IOException || (error as? ApiException)?.status?.let { it >= 500 } == true)
+                    SessionStore.cachedMeetings(context, token) else null
+                if (saved != null) {
+                    val items = saved.getJSONArray("meetings")
+                    if (meetings == null) meetings = List(items.length()) { Meeting.fromJson(items.getJSONObject(it)) }
+                    val stamp = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(saved.getLong("at")))
+                    refreshError = "Нет связи. Обновлено $stamp"
+                } else refreshError = error.meetingMessage("Не удалось обновить встречи.")
+            }
         } finally {
             refreshing = false
         }
     }
 
+    var counter by remember { mutableStateOf<Meeting?>(null) }
+    var reason by remember { mutableStateOf("") }
+    var personal by remember { mutableStateOf(false) }
     fun change(meeting: Meeting, action: MeetingAction) {
         if (busyMeeting != null) return
         busyMeeting = meeting.id
@@ -259,11 +296,12 @@ internal fun MeetingsScreen(
             var reload = false
             try {
                 lock.withLock {
-                    val updated = AccountApi.changeMeeting(token, meeting.id, action)
+                    val updated = AccountApi.changeMeeting(token, meeting, action, reason)
                     meetings = meetings?.map { if (it.id == updated.id) updated else it }
                 }
                 confirmation = null
                 if (action == MeetingAction.Accept) onSection(MeetingSection.Confirmed)
+                reload = true
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -299,7 +337,10 @@ internal fun MeetingsScreen(
                 Icon(Icons.Default.Refresh, "Обновить встречи", tint = Teal)
             }
         })
-        VenueMapButton(token)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { VenueMapButton(token) }
+            if (BuildConfig.BUILD_TYPE != "expert") TextButton(onClick = { personal = true }) { Text("Моё время") }
+        }
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -329,8 +370,9 @@ internal fun MeetingsScreen(
                     }
                 }
                 items(rows, key = Meeting::id) { meeting ->
-                    MeetingCard(meeting, busyMeeting == null, onAccept = { change(meeting, MeetingAction.Accept) },
-                        onConfirmAction = { action ->
+                    MeetingCard(meeting, busyMeeting == null && refreshError == null, onAccept = { change(meeting, MeetingAction.Accept) },
+                        onCounter = { counter = meeting }, onConfirmAction = { action ->
+                            reason = ""
                             actionError = null
                             confirmation = meeting to action
                         })
@@ -339,9 +381,14 @@ internal fun MeetingsScreen(
         }
     }
 
+    if (personal) AvailabilityDialog(token) { personal = false }
+    counter?.let { m ->
+        MeetingDialog(token, m.peerId, m.peerName, m, onDismiss = { counter = null },
+            onOpenMeetings = { counter = null; onSection(it); scope.launch { refresh() } }, onSessionExpired = onSessionExpired)
+    }
     confirmation?.let { (meeting, action) ->
         val cancel = action == MeetingAction.Cancel
-        val button = if (cancel && meeting.status == MeetingStatus.Pending) "Отозвать заявку"
+        val button = if (action == MeetingAction.Withdraw) "Отозвать заявку"
             else if (cancel) "Отменить встречу" else "Отклонить заявку"
         AlertDialog(
             onDismissRequest = { if (busyMeeting == null) { confirmation = null; actionError = null } },
@@ -350,11 +397,12 @@ internal fun MeetingsScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("${meeting.peerName}\n${meeting.dateTimeLabel} · Стол ${meeting.tableId}")
                     Text("После подтверждения стол снова станет доступен.")
+                    if (cancel) OutlinedTextField(reason, { if (it.length <= 500) reason = it }, label = { Text("Причина отмены *") })
                     actionError?.let { MeetingError(it) }
                     if (busyMeeting != null) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
             },
-            confirmButton = { Button(onClick = { change(meeting, action) }, enabled = busyMeeting == null) { Text(button) } },
+            confirmButton = { Button(onClick = { change(meeting, action) }, enabled = busyMeeting == null && (!cancel || reason.isNotBlank())) { Text(button) } },
             dismissButton = {
                 TextButton(onClick = { confirmation = null; actionError = null }, enabled = busyMeeting == null) { Text("Назад") }
             },
@@ -367,6 +415,7 @@ private fun MeetingCard(
     meeting: Meeting,
     enabled: Boolean,
     onAccept: () -> Unit,
+    onCounter: () -> Unit,
     onConfirmAction: (MeetingAction) -> Unit,
 ) {
     Card(
@@ -384,9 +433,18 @@ private fun MeetingCard(
             }
             Text("${meeting.dateTimeLabel} · Стол ${meeting.tableId}", color = Teal, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
             if (meeting.topic.isNotBlank()) Text(meeting.topic, color = Ink, fontSize = 13.sp)
+            if (meeting.message.isNotBlank()) Text(meeting.message, color = Muted)
+            if (meeting.reason.isNotBlank()) {
+                Text("Причина отмены · " + meeting.reason, color = Ink)
+                if (meeting.changedAt.isNotBlank()) {
+                    val at = MeetingSlot(meeting.changedAt, emptyList())
+                    Text("Отменена · ${at.dayLabel} ${at.timeLabel} МСК", color = Muted)
+                }
+            }
             if (meeting.startsAt.isAfter(Instant.now())) {
                 when {
                     meeting.status == MeetingStatus.Pending && !meeting.outgoing -> {
+                        if (BuildConfig.BUILD_TYPE != "expert") TextButton(enabled = enabled, onClick = onCounter) { Text("Предложить другое время") }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = onAccept, enabled = enabled, modifier = Modifier.weight(1f)) { Text("Принять") }
                             OutlinedButton(onClick = { onConfirmAction(MeetingAction.Decline) }, enabled = enabled, modifier = Modifier.weight(1f)) {
@@ -395,7 +453,7 @@ private fun MeetingCard(
                         }
                     }
                     meeting.status == MeetingStatus.Confirmed || meeting.status == MeetingStatus.Pending -> {
-                        OutlinedButton(onClick = { onConfirmAction(MeetingAction.Cancel) }, enabled = enabled) {
+                        OutlinedButton(onClick = { onConfirmAction(if (meeting.status == MeetingStatus.Pending) MeetingAction.Withdraw else MeetingAction.Cancel) }, enabled = enabled) {
                             Text(if (meeting.status == MeetingStatus.Pending) "Отозвать заявку" else "Отменить встречу")
                         }
                     }
@@ -411,3 +469,78 @@ private fun MeetingError(message: String, modifier: Modifier = Modifier) {
 }
 
 private fun Exception.meetingMessage(fallback: String) = (this as? ApiException)?.message ?: fallback
+
+@Composable
+private fun AvailabilityDialog(token: String, close: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var slots by remember { mutableStateOf<List<MeetingSlot>>(emptyList()) }
+    var closed by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var busy by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf("") }
+    suspend fun load(at: String? = null) {
+        busy = true
+        error = ""
+        try {
+            val result = AccountApi.personal(token, at, at != null && at !in closed)
+            val choices = result.getJSONArray("choices")
+            val hidden = result.getJSONArray("closed")
+            slots = List(choices.length()) { MeetingSlot(choices.getString(it), emptyList()) }
+            closed = List(hidden.length()) { hidden.getString(it) }.toSet()
+        } catch (e: Exception) { error = e.message ?: "Не удалось обновить расписание" }
+        finally { busy = false }
+    }
+    LaunchedEffect(token) { load() }
+    AlertDialog(onDismissRequest = close, title = { Text("Моё время") }, text = {
+        Column {
+            Text("Отметьте интервалы, когда вы заняты. Время московское, шаг 30 минут.")
+            if (busy) LinearProgressIndicator()
+            if (error.isNotBlank()) MeetingError(error)
+            LazyColumn(Modifier.heightIn(max = 370.dp)) {
+                items(slots, key = { it.startsAt }) { s ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(s.startsAt in closed, enabled = !busy, onCheckedChange = { scope.launch { load(s.startsAt) } })
+                        Text("${s.dayLabel} · ${s.timeLabel}")
+                    }
+                }
+            }
+        }
+    }, confirmButton = { TextButton(onClick = close) { Text("Готово") } })
+}
+
+@Composable
+internal fun NotificationsScreen(token: String, onBack: () -> Unit) {
+    var rows by remember(token) { mutableStateOf<List<org.json.JSONObject>?>(null) }
+    var error by remember { mutableStateOf("") }
+    val names = mapOf("pending" to "Возможная встреча", "confirmed" to "Встреча принята", "expired" to "Время истекло",
+        "withdrawn" to "Заявка отозвана", "counter" to "Предложено другое время", "cancelled" to "Встреча отменена",
+        "completed" to "Встреча завершена", "declined" to "Заявка отклонена", "reminder" to "Встреча скоро начнётся")
+    LaunchedEffect(token) {
+        try {
+            val data = AccountApi.notices(token)
+            rows = List(data.length()) { data.getJSONObject(it) }
+        } catch (e: Exception) { error = e.message ?: "Не удалось загрузить уведомления" }
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Уведомления", Modifier.weight(1f), color = Ink, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+            TextButton(onClick = onBack) { Text("Закрыть") }
+        }
+        if (error.isNotEmpty()) MeetingError(error)
+        else if (rows == null) LinearProgressIndicator()
+        else if (rows.isNullOrEmpty()) Text("Пока нет уведомлений", color = Muted)
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(rows.orEmpty(), key = { it.getLong("id") }) { n ->
+                val slot = MeetingSlot(n.getString("startsAt"), emptyList())
+                Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(names[n.getString("action")].orEmpty(), color = Teal, fontWeight = FontWeight.Bold)
+                        Text(n.getString("topic") + " · " + n.getString("peer"), color = Ink)
+                        Text("${slot.dayLabel} · ${slot.timeLabel} МСК · Стол " + n.getString("tableId"))
+                        if (n.optString("reason").isNotBlank()) Text(n.getString("reason"))
+                        if (n.getString("action") in setOf("confirmed", "reminder")) VenueMapButton(token)
+                    }
+                }
+            }
+        }
+    }
+}

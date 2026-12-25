@@ -1,7 +1,26 @@
-name: sirius-public
+name: sirius-main
 services:
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sirius
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_owner
+    secrets: [pg_owner, pg_password]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./backend/pg/bootstrap.sql:/docker-entrypoint-initdb.d/bootstrap.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U sirius -d sirius"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
   api:
-    image: sirius-public-api:local
+    depends_on:
+      db:
+        condition: service_healthy
+    secrets: [pg_password]
+    image: sirius-main-api:postgres
     build:
       context: ./backend
       dockerfile: Dockerfile.main
@@ -13,15 +32,18 @@ services:
       HOST: 0.0.0.0
       PORT: "8080"
       SIRIUS_AI: "true"
-      SIRIUS_MAIL_RATE_LIMIT_PAUSED_UNTIL: ${SIRIUS_MAIL_RATE_LIMIT_PAUSED_UNTIL:-}
-      SIRIUS_DB_PATH: /app/data/main.sqlite
+      PGHOST: db
+      PGDATABASE: sirius
+      PGUSER: sirius
+      PG_PASSWORD_FILE: /run/secrets/pg_password
+      SIRIUS_IMPORT_SQLITE: /app/data/main.sqlite
       SIRIUS_LOCAL_CONTENT_PORT: "8081"
       SIRIUS_LOCAL_CONTENT_HOST: 0.0.0.0
     volumes:
       - main-data:/app/data
-      - ./server-config:/config:ro
+      - ./server-config/public:/config:ro
     ports:
-      - "${SIRIUS_MAIN_BIND:-0.0.0.0}:${SIRIUS_MAIN_PORT:-8080}:8080"
+      - "${SIRIUS_MAIN_BIND:-127.0.0.1}:${SIRIUS_MAIN_PORT:-8080}:8080"
       - "127.0.0.1:${SIRIUS_MAIN_ADMIN_PORT:-8082}:8081"
     healthcheck:
       test: ["CMD", "node", "main/health.mjs"]
@@ -43,3 +65,9 @@ services:
       retries: 10
 volumes:
   main-data:
+  postgres-data:
+secrets:
+  pg_owner:
+    file: ./server-config/postgres-owner
+  pg_password:
+    file: ./server-config/postgres-password

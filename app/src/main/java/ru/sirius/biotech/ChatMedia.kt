@@ -47,7 +47,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
 
-private const val CHAT_MEDIA_LIMIT = 20L * 1024 * 1024
+private const val CHAT_MEDIA_LIMIT = 10_000_000L
 
 internal enum class ChatMediaKind(val label: String, val extensions: Map<String, String>) {
     Photo("Фото", mapOf("image/jpeg" to "jpg", "image/png" to "png", "image/webp" to "webp")),
@@ -109,7 +109,7 @@ internal suspend fun InputStream.copyChatMediaTo(output: OutputStream) {
         val count = read(buffer)
         if (count < 0) break
         total += count
-        if (total > CHAT_MEDIA_LIMIT) throw ChatMediaException("Размер файла превышает 20 МБ.")
+        if (total > CHAT_MEDIA_LIMIT) throw ChatMediaException("Размер файла превышает 10 МБ.")
         output.write(buffer, 0, count)
     }
     if (total == 0L) throw ChatMediaException("Файл пуст.")

@@ -26,7 +26,7 @@ test('private chat history persists, paginates, and can be retrieved only by its
   async function start() {
     server = spawn(process.execPath, ['server.mjs'], {
       cwd: import.meta.dirname, windowsHide: true,
-      env: { HOST: '127.0.0.1', PORT: '0', SIRIUS_DB_PATH: path },
+      env: { SIRIUS_MEDIA_USER_BYTES: '100', SIRIUS_MEDIA_FORUM_BYTES: '125', SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, ALLOW_ANY_EMAIL: 'true', NODE_ENV: 'test', HOST: '127.0.0.1', PORT: '0', SIRIUS_DB_PATH: path },
     });
     const [line] = await once(server.stdout, 'data');
     const port = line.toString().match(/http:\/\/localhost:(\d+)/)[1];
@@ -105,10 +105,16 @@ test('private chat history persists, paginates, and can be retrieved only by its
   assert.equal((await upload(incomplete, image)).status, 403);
   assert.equal((await upload(alice, image, 'text/html')).status, 415);
   assert.equal((await upload(alice, Buffer.alloc(0))).status, 400);
-  assert.equal((await upload(alice, Buffer.alloc(20 * 1024 * 1024 + 1), 'video/mp4')).status, 413);
+  assert.equal((await upload(alice, Buffer.alloc(10_000_001), 'video/mp4')).status, 413);
 
-  const uploadResponse = await upload(alice, image);
-  assert.equal(uploadResponse.status, 201);
+  assert.equal((await upload(alice, image, 'image/jpeg')).status, 415);
+  assert.equal((await upload(alice, image.subarray(0, 30))).status, 415);
+  assert.equal((await upload(alice, Buffer.from('invalid media'), 'video/mp4')).status, 415);
+  const uploads = await Promise.all([upload(alice, image), upload(alice, image)]);
+  assert.deepEqual(uploads.map(item => item.status).sort(), [200, 201]);
+  const uploadResponse = uploads.find(item => item.status === 201);
+  assert.equal((await upload(alice, image, 'image/png', randomUUID())).status, 413);
+  assert.equal((await upload(carol, image, 'image/png', randomUUID())).status, 413);
   const attachment = (await uploadResponse.json()).message;
   assert.equal(attachment.mediaType, 'image/png');
   assert.equal(attachment.text, '');

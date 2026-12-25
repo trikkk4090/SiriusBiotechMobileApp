@@ -23,8 +23,9 @@ assert.equal((await fetch(api + '/admin/api/posts')).status, 404);
 const base = api + '/api/v1';
 const created = [];
 async function participant(name, interest) {
-  const email = randomUUID() + '@example.test';
-  await call(base + '/auth/register', 'POST', null, { email, password: randomUUID() });
+  const password = randomUUID();
+  const email = 'qa' + (created.length + 1) + '@example.test';
+  await call(base + '/auth/register', 'POST', null, { email });
   const messages = (await call(inbox + '/api/v1/messages')).messages;
   const item = messages.find(m => m.To.some(t => t.Address === email));
   assert.ok(item, 'No email in Mailpit');
@@ -32,9 +33,10 @@ async function participant(name, interest) {
   const code = mail.Text.match(/\b\d{6}\b/)?.[0];
   assert.ok(code);
   const session = await call(base + '/auth/verify-email', 'POST', null, { email, code });
-  created.push(session.token);
+  await call(base + '/users/me/password', 'POST', session.token, { newPassword:password, repeat:password });
+  created.push({ token: session.token, password });
   await call(base + '/users/me/profile', 'PUT', session.token, {
-    fullName: name, organization: 'Тест', category: 'Студент', positionStatus: 'Стажёр', interests: [interest],
+    acceptedVersion: session.user.policyVersion, fullName: name, organization: 'Тест', category: 'Студент', positionStatus: 'Стажёр', interests: [interest],
   });
   return session;
 }
@@ -51,5 +53,5 @@ try {
   assert.ok(result.recommendations.some(r => r.candidateId === b.user.id && r.reasonCode === 'related_topic'));
   console.log('OK: Mailpit, two profiles, authenticated recommendations, SiriusAI related_topic');
 } finally {
-  for (const token of created) await call(base + '/users/me/delete', 'POST', token, {});
+  for (const { token, password } of created) await call(base + '/users/me/delete', 'POST', token, { password });
 }

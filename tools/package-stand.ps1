@@ -3,7 +3,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $files = @(
     'compose.yaml', 'EXPERT.md', 'start-demo.cmd', 'tools/check-stand.mjs',
-    'backend/.dockerignore', 'backend/Dockerfile', 'backend/server.mjs',
+    'backend/.dockerignore', 'backend/Dockerfile', 'backend/server.mjs', 'backend/sqlite-demo.mjs',
+    'backend/admission.mjs','backend/limits.mjs','backend/media.mjs','backend/check_media.py','backend/storage.mjs',
     'backend/mail.mjs', 'backend/python.mjs', 'backend/recommendations.mjs',
     'backend/meetings.mjs', 'backend/venue-routing.mjs',
     'backend/fixtures/recommendation-profiles.json',

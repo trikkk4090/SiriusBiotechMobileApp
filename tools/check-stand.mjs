@@ -44,8 +44,9 @@ try {
   await call(mobile + '/auth/logout', token, {});
 }
 console.log('OK: draft, publication, mobile sync, removal');
+const password = randomUUID();
 const email = randomUUID() + '@example.test';
-await call(mobile + '/auth/register', null, { email, password: randomUUID() });
+await call(mobile + '/auth/register', null, { email, password });
 const messages = (await call(inbox + '/api/v1/messages')).messages;
 const letter = messages.find(msg => msg.To.some(to => to.Address === email));
 assert.ok(letter, 'Registration email missing');
@@ -54,5 +55,5 @@ const code = message.Text.match(/\b\d{6}\b/)?.[0];
 assert.ok(code, 'No code in email');
 const verified = await call(mobile + '/auth/verify-email', null, { email, code });
 assert.ok(verified.token);
-await call(mobile + '/users/me/delete', verified.token, {});
+await call(mobile + '/users/me/delete', verified.token, { password });
 console.log('OK: registration, Mailpit, verification, cleanup');

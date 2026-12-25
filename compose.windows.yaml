@@ -4,7 +4,7 @@ services:
     environment:
       SIRIUS_PRIVATE: "true"
       SMTP_GMAIL_UPLINK: "true"
-      SIRIUS_CONTENT_BASE_URL: ${SIRIUS_CONTENT_BASE_URL:?Set organizer HTTPS URL}
+      SIRIUS_CONTENT_BASE_URL: https://158.160.205.107
     secrets:
       - server_env
       - panel_code

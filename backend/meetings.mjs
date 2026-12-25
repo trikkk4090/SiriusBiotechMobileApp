@@ -53,7 +53,7 @@ export function createMeetingService(db, fail) {
   const participant = db.prepare(`SELECT 1 FROM profiles p JOIN users u ON u.id=p.user_id
     WHERE p.user_id=? AND p.completed=1 AND u.account_status='active'`);
   const selectMeetings = `SELECT m.*, p.full_name, p.organization, p.avatar_data IS NOT NULL AS has_avatar
-    FROM meetings m LEFT JOIN profiles p ON p.user_id=CASE WHEN m.requester_id=? THEN m.recipient_id ELSE m.requester_id END`;
+    FROM meetings m LEFT JOIN active_profiles p ON p.user_id=CASE WHEN m.requester_id=? THEN m.recipient_id ELSE m.requester_id END`;
   const findMeeting = db.prepare(`${selectMeetings} WHERE m.id=? AND (m.requester_id=? OR m.recipient_id=?)`);
   const listMeetings = db.prepare(`${selectMeetings} WHERE m.requester_id=? OR m.recipient_id=? ORDER BY m.starts_at, m.id`);
   const findRetry = db.prepare('SELECT * FROM meetings WHERE requester_id=? AND client_id=?');
@@ -200,7 +200,7 @@ export function createMeetingService(db, fail) {
       });
     },
 
-    cancelForDeletedAccount(id, now) {
+    cancelUpcomingForUser(id, now) {
       cancelUpcoming.run(id, id, now);
     },
   };

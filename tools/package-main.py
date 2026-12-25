@@ -8,14 +8,17 @@ root = Path(__file__).resolve().parents[1]
 out = root / 'build'
 out.mkdir(exist_ok=True)
 common = [
-    'SERVER.md', 'compose.main.yaml', 'start-server.cmd', 'start-server.sh',
-    'tools/start-server.ps1', 'server-config/server.env.example',
+    'SERVER.md', 'SECURITY.md', 'compose.main.yaml', 'start-server.cmd', 'start-server.sh',
+    'tools/start-server.ps1', 'backend/pg/bootstrap.sql', 'server-config/server.env.example',
     'backend/Dockerfile.main', 'backend/Dockerfile.main.dockerignore',
     'backend/ai/NOTICE.txt', 'backend/ai/LICENSE-APACHE-2.0.txt',
 ]
 source = [
     'backend/' + f for f in [
-        'server.mjs', 'meetings.mjs', 'venue-routing.mjs', 'recommendations.mjs',
+        'package.json', 'pnpm-lock.yaml', 'pg/database.mjs', 'pg/schema.sql', 'pg/migrate.mjs', 'pg/http.mjs',
+        'pg/meetings.mjs', 'pg/api.mjs', 'pg/routes.mjs', 'pg/content.mjs', 'pg/auth.mjs', 'pg/panel.mjs',
+        'pg/import.py', 'pg/index.html', 'pg/panel.js',
+        'server.mjs', 'admission.mjs', 'limits.mjs', 'media.mjs', 'check_media.py', 'storage.mjs', 'meetings.mjs', 'venue-routing.mjs', 'recommendations.mjs',
         'python.mjs', 'mail.mjs', 'mail.py', 'main/start.mjs', 'main/health.mjs',
         'demo/admin.css', 'demo/admin.js', 'demo/index.html', 'demo/stand.mjs',
         'ai/requirements.txt', 'ai/worker.py', 'ai/config.json', 'ai/SHA256SUMS',
@@ -26,10 +29,14 @@ source = [
         'ai/model/tokenizer/tokenizer_config.json', 'ai/model/tokenizer/vocab.txt',
     ]
 ]
-parts = sorted((root / 'backend/ai/model').glob('best.safetensors.part-*'))
-if len(parts) != 15:
-    raise RuntimeError("Expected all 15 SiriusAI weight files")
-source += [p.relative_to(root).as_posix() for p in parts]
+weights = root / 'backend/ai/model'
+checkpoint = weights / 'best.safetensors'
+weight_files = sorted(weights.glob('best.safetensors.part-*'))
+if not weight_files and checkpoint.is_file():
+    weight_files = [checkpoint]
+if not weight_files:
+    raise SystemExit('Missing SiriusAI weights')
+source += [path.relative_to(root).as_posix() for path in weight_files]
 apk = root / 'app/build/outputs/apk/debug/app-debug.apk'
 images = out / 'main-images.tar'
 
@@ -48,7 +55,7 @@ def package(name, files, offline=False):
 with tarfile.open(images) as tar:
     manifest = json.load(tar.extractfile('manifest.json'))
     assert {tag for image in manifest for tag in (image.get('RepoTags') or [])} == {
-        'sirius-public-api:local', 'axllent/mailpit:v1.35.1'}
+        'sirius-main-api:postgres', 'postgres:17-bookworm', 'axllent/mailpit:v1.35.1'}
     for image in manifest:
         config = json.load(tar.extractfile(image['Config']))
         assert config['architecture'] == 'amd64' and config['os'] == 'linux'

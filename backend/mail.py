@@ -65,7 +65,7 @@ def send_mail(recipient, purpose, code=None):
             "доставка почты работает. Никаких действий не требуется."
         )
     else:
-        action = {"verify": "подтверждения регистрации", "reset": "сброса пароля"}[purpose]
+        action = {"verify": "входа", "delete": "удаления аккаунта", "reset": "сброса пароля"}[purpose]
         message["Subject"] = f"Код {action} в Sirius.Biotech"
         message.set_content(
             f"Ваш код для {action}: {code}\n\n"

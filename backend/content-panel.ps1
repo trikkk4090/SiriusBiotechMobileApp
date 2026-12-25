@@ -1,17 +1,10 @@
 ﻿param([switch]$Configure)
 
 $ErrorActionPreference = 'Stop'
-$panel = $env:SIRIUS_CONTENT_BASE_URL
+$panel = 'https://158.160.205.107'
 $file = Join-Path $PSScriptRoot 'data\panel-code.dpapi'
 
 if ($Configure) {
-    if (-not $panel) { $panel = Read-Host 'Organizer panel base URL (HTTPS)' }
-    $uri = $null
-    if (-not [Uri]::TryCreate($panel, [UriKind]::Absolute, [ref]$uri) -or
-        $uri.Scheme -ne 'https' -or -not $uri.Host -or $uri.UserInfo -or $uri.Query -or $uri.Fragment) {
-        throw 'Enter an HTTPS base URL without credentials, query, or fragment.'
-    }
-    $panel = $uri.AbsoluteUri.TrimEnd('/') -replace '/admin(/login)?$', ''
     Add-Type -AssemblyName System.Windows.Forms
     [System.Windows.Forms.Application]::EnableVisualStyles()
     $form = [System.Windows.Forms.Form]::new()
@@ -48,8 +41,7 @@ if ($Configure) {
     $form.Add_Shown({ $form.Activate(); $box.Focus() | Out-Null })
     try {
         if ($form.ShowDialog() -ne 'OK') { Write-Output 'Cancelled'; return }
-        $payload = @{url=$panel;code=$box.Text.Trim()} | ConvertTo-Json -Compress
-        $secret = ConvertTo-SecureString -String $payload -AsPlainText -Force
+        $secret = ConvertTo-SecureString -String $box.Text.Trim() -AsPlainText -Force
         $box.Clear()
         [IO.Directory]::CreateDirectory((Split-Path -Parent $file)) | Out-Null
         [IO.File]::WriteAllText($file, (ConvertFrom-SecureString $secret))
@@ -61,15 +53,13 @@ if ($Configure) {
     return
 }
 
-# Keep the code bound to the address saved with it, even if the environment changes.
-if ((Test-Path -LiteralPath $file) -and -not $env:SIRIUS_CONTENT_ADMIN_CODE) {
+# Bind the saved code to this organizer. Never send it to a URL supplied by a different configuration.
+if ((Test-Path -LiteralPath $file) -and -not $env:SIRIUS_CONTENT_ADMIN_CODE -and
+    (-not $env:SIRIUS_CONTENT_BASE_URL -or $env:SIRIUS_CONTENT_BASE_URL.TrimEnd('/') -eq $panel)) {
     $secret = ConvertTo-SecureString ([IO.File]::ReadAllText($file))
     try {
-        $saved = [System.Net.NetworkCredential]::new('', $secret).Password | ConvertFrom-Json
-        if (-not $panel -or $panel.TrimEnd('/') -ceq $saved.url) {
-            $env:SIRIUS_CONTENT_BASE_URL = $saved.url
-            $env:SIRIUS_CONTENT_ADMIN_CODE = $saved.code
-        }
+        $env:SIRIUS_CONTENT_BASE_URL = $panel
+        $env:SIRIUS_CONTENT_ADMIN_CODE = [System.Net.NetworkCredential]::new('', $secret).Password
     } finally {
         $secret.Dispose()
     }

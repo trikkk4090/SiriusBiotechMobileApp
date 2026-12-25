@@ -17,8 +17,7 @@ if not defined SIRIUS_MAIL_PORT set SIRIUS_MAIL_PORT=8025
 echo API     http://localhost:%SIRIUS_API_PORT%/health
 echo Admin   http://localhost:%SIRIUS_ADMIN_PORT%
 echo Mail    http://localhost:%SIRIUS_MAIL_PORT%
-echo Phone - use the Wi-Fi IPv4 address below with port %SIRIUS_API_PORT%:
-powershell.exe -NoProfile -Command "Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.HardwareInterface } | Select-Object InterfaceAlias,@{n='IPv4';e={$_.IPv4Address.IPAddress}} | Format-Table"
+echo USB     adb reverse tcp:%SIRIUS_API_PORT% tcp:%SIRIUS_API_PORT%
 pause
 exit /b 0
 :failed
