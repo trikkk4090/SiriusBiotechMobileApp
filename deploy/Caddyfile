@@ -1,0 +1,46 @@
+{
+	default_sni {$SIRIUS_HOST}
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			read_body 90s
+			idle 2m
+		}
+	}
+}
+
+http:// {
+	respond 404
+}
+
+https://{$SIRIUS_HOST} {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			profile shortlived
+			disable_tlsalpn_challenge
+		}
+	}
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+	}
+	@mobile path /health /api/v1/*
+	handle @mobile {
+		request_body {
+			max_size 10000000
+		}
+		reverse_proxy api:8080 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				response_header_timeout 90s
+				keepalive 20s
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+}

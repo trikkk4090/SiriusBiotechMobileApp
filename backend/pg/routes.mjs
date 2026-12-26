@@ -5,6 +5,7 @@ import {authenticate} from './auth.mjs';
 import {pair} from './meetings.mjs';
 import {mediaLimit,validateMedia,enforceQuota} from '../media.mjs';
 import {publishedContent} from './content.mjs';
+import {remember} from './lifecycle.mjs';
 import {loadVenueRouting,makeVenueRoute} from '../venue-routing.mjs';
 const venueRouting=loadVenueRouting();
 const favoriteIds=async id=>(await select('SELECT session_id FROM program_favorites WHERE user_id=$1 ORDER BY session_id',id)).map(r=>r.session_id);
@@ -148,6 +149,7 @@ export async function routes(req,res,url,path,auth,participants){
         await statement("UPDATE chat_messages SET body='', deleted_at=$1, original_body_hash=NULL WHERE id=$2").run(deletedAt, messageId);
         await statement('DELETE FROM chat_media WHERE message_id=$1').run(messageId);
         await recordChatChange(messageId);
+        remember({type:'message',id:messageId,sender:id});
         return chatMessage({ ...row, body: '', mime_type: null, deleted_at: deletedAt, revision: await revision(messageId) });
       });
       return send(res, 200, { message });

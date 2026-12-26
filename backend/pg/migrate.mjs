@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { lock, one, pool, query, rows, transaction } from './database.mjs';
+import { synthetic } from './policy.mjs';
 
 const tables = ['users','profiles','sessions','email_challenges','pending_registrations','admin_audit_log',
   'local_content','program_favorites','chat_messages','chat_media','chat_changes','meetings','rate_events','password_locks'];
@@ -49,6 +50,7 @@ async function importSnapshot(path) {
 }
 
 export async function migrate({source, dryRun=false,requireExisting=false}={}) {
+  if (synthetic && source) throw Error('SQLite import is forbidden in synthetic mode');
   const rollback = Error('dry run');
   try {
     await transaction(async () => {
@@ -56,7 +58,23 @@ export async function migrate({source, dryRun=false,requireExisting=false}={}) {
       await query(readFileSync(new URL('schema.sql',import.meta.url),'utf8'));
       const previous = await one("SELECT details FROM migrations WHERE name='initial'");
       if (previous) {
+        if (Boolean(previous.details.synthetic) !== synthetic) throw Error('Use separate databases for real and synthetic accounts');
+        if (synthetic && (previous.details.imported || await one(`
+          SELECT 1 FROM (
+            SELECT email FROM admissions UNION ALL SELECT email FROM users WHERE account_status <> 'deleted'
+            UNION ALL SELECT email FROM email_challenges UNION ALL SELECT email FROM pending_registrations
+          ) addresses WHERE email !~* '^[^@[:space:]]+@example[.]test$' LIMIT 1`))) {
+          throw Error('External addresses or imported accounts require SMTP');
+        }
         if (source && !previous.details.imported) throw Error('Already initialized without import. Use a new database.');
+        // Old deletion dates must never reactivate, including after a restore.
+        // Keep the tombstone for a forum which has already been purged.
+        await query(`UPDATE forum SET settings=(settings-'purgeAt') ||
+          CASE WHEN coalesce(settings->>'purgeAt','')<>'' THEN
+            jsonb_build_object('retention','Автоматическое удаление отключено. При закрытии доступа данные сохраняются.',
+              'policyVersion',(settings->>'policyVersion')::int+1)
+          ELSE '{}'::jsonb END
+          WHERE id=1 AND settings ? 'purgeAt' AND NOT (settings ? 'purgedAt')`);
         console.log('PostgreSQL schema initialized');
         return;
       }
@@ -66,12 +84,13 @@ export async function migrate({source, dryRun=false,requireExisting=false}={}) {
       const settings = {
         dates: Array.from({length:5},(_,i)=>'2027-05-'+(17+i)), open:'09:00', close:'19:00',
         tables:Array.from({length:20},(_,i)=>String(i+1).padStart(2,'0')), closed:[], outgoing:null, incoming:null,
-        contact:'Стойка регистрации саммита «Сириус.Биотех»', closeAt:'', retention:'',
+        contact:'Стойка регистрации саммита «Сириус.Биотех»', closeAt:'',
+        retention:'Автоматическое удаление отключено. При закрытии доступа данные сохраняются.',
         policy:'Тестовый режим. Используйте вымышленные данные. Профиль виден допущенным участникам. Контакты открываются по вашим настройкам. Данные используются для поиска, общения и организации встреч. Удалить аккаунт можно в профиле.',
-        policyVersion:1, draft:true,
+        policyVersion:1, draft:!synthetic,
       };
       await query('INSERT INTO forum VALUES(1,$1)',[settings]);
-      await query("INSERT INTO migrations(name,details) VALUES('initial',$1)",[{imported:Boolean(source),counts}]);
+      await query("INSERT INTO migrations(name,details) VALUES('initial',$1)",[{imported:Boolean(source),synthetic,counts}]);
       console.log('Verified source rows including binary content',counts);
       if (dryRun) throw rollback;
     });

@@ -18,9 +18,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.AddAPhoto
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
@@ -69,7 +72,11 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 private const val KEY_ALIAS = "sirius.account.session.v1"
-private const val SESSION_PREFS = "sirius_secure_session"
+// The original package used the emulator. Keep its old token out of VPS requests,
+// including the background service that can start before the first activity.
+private val SESSION_PREFS = if (BuildConfig.BUILD_TYPE == "debug")
+    "sirius_secure_session_" + BuildConfig.API_BASE_URL.replace('/', '_')
+else "sirius_secure_session"
 private const val CONNECTION_ERROR = "Не удалось связаться с сервером. Потяните экран вниз, чтобы повторить."
 private val accountCategories = listOf(
     "Сотрудник научно-образовательной организации", "Студент",
@@ -191,16 +198,19 @@ internal object SessionStore {
 }
 
 internal object AccountApi {
-    val canSelectServer = BuildConfig.BUILD_TYPE == "debug" || BuildConfig.BUILD_TYPE == "expert"
-    val defaultPort = if (BuildConfig.BUILD_TYPE == "expert") 18080 else 8080
+    val canSelectServer = BuildConfig.BUILD_TYPE == "local"
+    const val defaultPort = 8080
     @Volatile private var serverUrl = BuildConfig.API_BASE_URL
     private val baseUrl get() = serverUrl.trimEnd('/') + "/"
 
     fun loadServer(context: Context) {
-        if (canSelectServer) {
-            serverUrl = context.getSharedPreferences("stand", Context.MODE_PRIVATE)
-                .getString("url", null) ?: BuildConfig.API_BASE_URL
+        val prefs = context.getSharedPreferences("stand", Context.MODE_PRIVATE)
+        val saved = prefs.getString("url", null)
+        if (saved != null && !allowed(saved)) {
+            SessionStore.clear(context)
+            prefs.edit().remove("url").apply()
         }
+        serverUrl = saved?.takeIf { allowed(it) } ?: BuildConfig.API_BASE_URL
     }
 
     fun standAddress() = URL(baseUrl).authority
@@ -212,24 +222,21 @@ internal object AccountApi {
     fun pushServer(context: Context): String {
         val url = if (canSelectServer) context.getSharedPreferences("stand", Context.MODE_PRIVATE)
             .getString("url", null) else null
-        return (url ?: BuildConfig.API_BASE_URL).trimEnd('/') + "/"
+        return (url ?: BuildConfig.API_BASE_URL).also { check(allowed(it)) }.trimEnd('/') + "/"
     }
+
+    private fun allowed(url: String) = url.trimEnd('/') == BuildConfig.API_BASE_URL.trimEnd('/') ||
+        (canSelectServer && runCatching { LocalEndpoint.parse(url, defaultPort) == url }.getOrDefault(false))
 
     suspend fun selectStand(context: Context, input: String) {
         check(canSelectServer)
-        val address = input.trim().removePrefix("http://").trimEnd('/')
-        val host = address.substringBefore(':')
-        val port = address.substringAfter(':', defaultPort.toString()).toIntOrNull()
-        require(android.util.Patterns.IP_ADDRESS.matcher(host).matches() && port != null && port in 1..65535) {
-            "Введите IPv4 компьютера, например 192.168.1.10 или 192.168.1.10:$defaultPort."
-        }
-        val url = "http://$host:$port/"
+        val url = LocalEndpoint.parse(input, defaultPort)
         val health = request("health", endpoint = url)
         require(health.optBoolean("ok") && health.optString("service") == "sirius-api") {
             "По этому адресу нет сервера Sirius."
         }
-        require(health.optBoolean("demo") == (BuildConfig.BUILD_TYPE == "expert")) {
-            "Выбран другой тип сервера. Проверьте порт. Основной сервер — 8080, демостенд — 18080."
+        require(!health.optBoolean("demo") && health.optString("database") == "postgresql") {
+            "Выберите локальный сервер Sirius с PostgreSQL. Стандартный порт — 8080."
         }
         if (url != serverUrl) {
             SessionStore.clear(context)
@@ -244,6 +251,7 @@ internal object AccountApi {
         upload: ChatUpload? = null,
         endpoint: String = baseUrl,
     ): JSONObject = withContext(Dispatchers.IO) {
+        check(allowed(endpoint)) { "Недопустимый адрес сервера." }
         val connection = (URL(endpoint + path.trimStart('/')).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 8_000
@@ -369,10 +377,10 @@ internal object AccountApi {
             }
         }
 
-    suspend fun meetings(token: String, context: Context): List<Meeting> = withContext(Dispatchers.Default) {
+    suspend fun meetings(token: String, context: Context, previous: List<Meeting>?): List<Meeting> = withContext(Dispatchers.Default) {
         val rows = request("api/v1/meetings", token = token).getJSONArray("meetings")
         val items = List(rows.length()) { Meeting.fromJson(rows.getJSONObject(it)) }
-        try { SessionStore.saveMeetings(context, token, rows) }
+        try { if (items != previous) SessionStore.saveMeetings(context, token, rows) }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { /* A local cache failure cannot invalidate a server response. */ }
         items
@@ -407,7 +415,7 @@ internal object AccountApi {
     }
 
     suspend fun changeMeeting(token: String, m: Meeting, action: MeetingAction, reason: String): Meeting {
-        val endpoint = if (BuildConfig.BUILD_TYPE == "expert" && action == MeetingAction.Withdraw) "cancel" else action.endpoint
+        val endpoint = action.endpoint
         val body = JSONObject().put("version", m.version).put("reason", reason)
             .put("clientId", java.util.UUID.randomUUID().toString())
         return Meeting.fromJson(request("api/v1/meetings/${m.id}/$endpoint", "POST", body, token).getJSONObject("meeting"))
@@ -435,14 +443,16 @@ internal object AccountApi {
         request("api/v1/users/me/delete-code", "POST", JSONObject(), token, responseTimeout = 30_000)
     }
 
-    suspend fun checkConnection() {
-        if (!request("health").optBoolean("ok")) {
+    suspend fun checkConnection(): Boolean {
+        val health = request("health")
+        if (!health.optBoolean("ok") || health.optString("service") != "sirius-api") {
             throw IOException("Server health check failed")
         }
+        return health.optString("mail") != "disabled"
     }
 
-    suspend fun register(email: String, password: String): String {
-        val result = request("api/v1/auth/register", "POST", JSONObject().put("email", email).apply { if (BuildConfig.BUILD_TYPE == "expert") put("password", password) }, responseTimeout = 30_000)
+    suspend fun register(email: String): String {
+        val result = request("api/v1/auth/register", "POST", JSONObject().put("email", email), responseTimeout = 30_000)
         return result.optString("message")
     }
     suspend fun verify(email: String, code: String): AccountSession = sessionFrom(request("api/v1/auth/verify-email", "POST", JSONObject().put("email", email).put("code", code)))
@@ -762,6 +772,7 @@ fun AccountRoot() {
                                     AccountApi.deleteAccount(current.token, password, byCode)
                                     clearSession()
                                     ChatRepository.removeAccount(context, current.id)
+                                    MeetingInbox.forget(context, current.id)
                                 } catch (error: CancellationException) {
                                     throw error
                                 } catch (error: Exception) {
@@ -789,8 +800,9 @@ fun AccountRoot() {
 @Composable private fun AuthenticationScreen(initialError: String?, onAuthenticated: (AccountSession) -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
-    val demo = BuildConfig.BUILD_TYPE == "expert"
-    var mode by remember { mutableStateOf(if (demo) "login" else "register") }
+    val remote = BuildConfig.API_BASE_URL.startsWith("https://")
+    var mailAvailable by remember { mutableStateOf(!remote) }
+    var mode by remember { mutableStateOf(if (remote) "login" else "register") }
     var repeat by remember { mutableStateOf("") }
     var seconds by remember { mutableStateOf(0) }
     LaunchedEffect(seconds) { if (seconds > 0) { kotlinx.coroutines.delay(1000); seconds-- } }
@@ -808,8 +820,17 @@ fun AccountRoot() {
     val requestInProgress = busy || refreshing
     var editingServer by remember { mutableStateOf(false) }
     val pullState = rememberPullToRefreshState()
-    val registerMode = mode == "register"
     val codeMode = mode == "verify" || mode == "reset-confirm"
+    LaunchedEffect(remote) {
+        if (remote) {
+            try {
+                mailAvailable = AccountApi.checkConnection()
+                connectionAvailable = true
+            }
+            catch (error: CancellationException) { throw error }
+            catch (_: Exception) { connectionMessage = CONNECTION_ERROR }
+        }
+    }
     fun perform(action: suspend () -> Unit) {
         if (busy || refreshing) return
         busy = true
@@ -837,7 +858,8 @@ fun AccountRoot() {
                 if (restored != null) {
                     onAuthenticated(restored)
                 } else {
-                    AccountApi.checkConnection()
+                    mailAvailable = AccountApi.checkConnection()
+                    if (!mailAvailable) mode = "login"
                     connectionAvailable = true
                     connectionMessage = "Сервер доступен."
                 }
@@ -862,13 +884,21 @@ fun AccountRoot() {
         Column(Modifier.fillMaxSize().background(Canvas).verticalScroll(rememberScrollState()).padding(horizontal = 22.dp, vertical = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Box(Modifier.size(62.dp).clip(RoundedCornerShape(20.dp)).background(Mint), Alignment.Center) { Text("S", color = Teal, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold) }
             Text("СИРИУС БИОТЕХ", Modifier.padding(top = 14.dp), color = Teal, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-            Text(when (mode) { "verify" -> "Подтвердите почту"; "reset-email", "reset-confirm" -> "Восстановление пароля"; "register" -> if (demo) "Создать аккаунт" else "По коду из письма"; else -> "По паролю" }, Modifier.padding(top = 8.dp), color = Ink, fontSize = 25.sp, fontWeight = FontWeight.Bold)
-            Text(when (mode) { "verify" -> "Введите код, отправленный на $email"; "reset-email", "reset-confirm" -> "Восстановим доступ к вашему аккаунту"; "register" -> if (demo) "Зарегистрируйтесь для участия в саммите" else "Для первого и повторного входа"; else -> "Войдите, чтобы продолжить знакомство" }, Modifier.padding(top = 6.dp, bottom = 22.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 13.sp)
+            Text(when (mode) { "verify" -> "Подтвердите почту"; "reset-email", "reset-confirm" -> "Восстановление пароля"; "register" -> "По коду из письма"; else -> "По паролю" }, Modifier.padding(top = 8.dp), color = Ink, fontSize = 25.sp, fontWeight = FontWeight.Bold)
+            Text(when (mode) { "verify" -> "Введите код, отправленный на $email"; "reset-email", "reset-confirm" -> "Восстановим доступ к вашему аккаунту"; "register" -> "Для первого и повторного входа"; else -> "Войдите, чтобы продолжить знакомство" }, Modifier.padding(top = 6.dp, bottom = 22.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 13.sp)
+            if (BuildConfig.BUILD_TYPE != "release") {
+                Text("Тестовая сборка · используйте вымышленные данные", color = Muted, fontSize = 12.sp)
+                if (remote) Text(
+                    (if (connectionAvailable) "Сервер доступен · " else "Сервер · ") + AccountApi.standAddress(),
+                    Modifier.padding(top = 4.dp, bottom = 8.dp),
+                    color = if (connectionAvailable) Teal else Muted, fontSize = 12.sp
+                )
+            }
             if (AccountApi.canSelectServer && !codeMode) {
                 var address by remember { mutableStateOf(AccountApi.standAddress()) }
                 if (editingServer) {
                     OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), singleLine = true,
-                        label = { Text("IPv4 компьютера · порт " + AccountApi.defaultPort) }, enabled = !requestInProgress)
+                        label = { Text("Эмулятор 10.0.2.2 или USB 127.0.0.1") }, enabled = !requestInProgress)
                     TextButton(enabled = !requestInProgress, onClick = { address = "10.0.2.2:" + AccountApi.defaultPort }) {
                         Text("Подставить адрес для эмулятора")
                     }
@@ -890,30 +920,17 @@ fun AccountRoot() {
                     TextButton(enabled = !requestInProgress, onClick = { editingServer = true }) {
                         Text("Сервер · " + AccountApi.standAddress() + "   Изменить")
                     }
-                    if (BuildConfig.BUILD_TYPE == "expert" && mode == "login") {
-                        Row {
-                            for ((key, name) in listOf("lisa" to "Лиза", "pavel" to "Павел")) {
-                                TextButton(enabled = !requestInProgress, onClick = {
-                                    email = "$key@example.test"
-                                    password = "SiriusDemo2026"
-                                }) { Text("Демо · $name") }
-                            }
-                        }
-                    }
                 }
-                if (BuildConfig.BUILD_TYPE == "expert") Text("Используйте тестовые данные. Коды приходят в Mailpit на компьютере.",
-                    Modifier.padding(bottom = 12.dp), color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center)
             }
             if (mode == "login" || mode == "register" || mode == "reset-email") {
                 OutlinedTextField(email, { email = it }, Modifier.fillMaxWidth(), label = { Text("Электронная почта") }, leadingIcon = { Icon(Icons.Default.MailOutline, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email))
-                if (mode == "login" || (registerMode && demo)) {
+                if (mode == "login") {
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("Пароль") }, leadingIcon = { Icon(Icons.Default.Lock, null) }, trailingIcon = { IconButton(onClick = { passwordVisible = !passwordVisible }) { Icon(if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, if (passwordVisible) "Скрыть пароль" else "Показать пароль") } }, singleLine = true, shape = RoundedCornerShape(14.dp), visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                    if (registerMode) Text("Не менее 12 символов. Пароль хранится только в виде стойкого хеша.", Modifier.fillMaxWidth().padding(top = 7.dp), color = Muted, fontSize = 11.sp)
                 }
             }
             if (codeMode) {
-                Text(if (BuildConfig.BUILD_TYPE == "expert") "Откройте на компьютере http://localhost:8025 и найдите письмо для своего адреса." else "Если письма нет во входящих, проверьте папку «Спам».", Modifier.padding(bottom = 10.dp), color = Muted, fontSize = 12.sp)
+                Text("Если письма нет во входящих, проверьте папку «Спам».", Modifier.padding(bottom = 10.dp), color = Muted, fontSize = 12.sp)
                 OutlinedTextField(code, { code = it.take(6) }, Modifier.fillMaxWidth(), label = { Text("Код из письма") }, leadingIcon = { Icon(Icons.Default.MailOutline, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 if (mode == "reset-confirm") { Spacer(Modifier.height(10.dp)); OutlinedTextField(newPassword, { newPassword = it }, Modifier.fillMaxWidth(), label = { Text("Новый пароль · от 12 символов") }, leadingIcon = { Icon(Icons.Default.Lock, null) }, trailingIcon = { IconButton(onClick = { newPasswordVisible = !newPasswordVisible }) { Icon(if (newPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, if (newPasswordVisible) "Скрыть пароль" else "Показать пароль") } }, singleLine = true, shape = RoundedCornerShape(14.dp), visualTransformation = if (newPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)) }
                 if (mode == "reset-confirm") OutlinedTextField(repeat, { repeat = it }, Modifier.fillMaxWidth(), label = { Text("Повторите пароль") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
@@ -926,9 +943,9 @@ fun AccountRoot() {
             Spacer(Modifier.height(18.dp))
             Button(onClick = {
                 when (mode) {
-                    "register" -> {
-                        if (demo && password.length < 12) { info = "Пароль должен содержать не менее 12 символов." }
-                        else perform { val result = AccountApi.register(email.trim(), password); code = ""; info = result; seconds = 60; mode = "verify" }
+                    "register" -> perform {
+                        val result = AccountApi.register(email.trim())
+                        code = ""; info = result; seconds = 60; mode = "verify"
                     }
                     "verify" -> perform { val result = AccountApi.verify(email.trim(), code); SessionStore.save(context, result); onAuthenticated(result) }
                     "reset-email" -> perform { val result = AccountApi.requestReset(email.trim()); info = result; code = ""; seconds = 60; mode = "reset-confirm" }
@@ -945,19 +962,68 @@ fun AccountRoot() {
                     code = ""; seconds = 60
                 }
             }, enabled = !requestInProgress && seconds == 0) { Text(if (seconds > 0) "Повторить через $seconds с" else "Отправить код повторно") }
-            if (mode == "login") TextButton(onClick = { mode = "reset-email"; info = null }) { Text("Забыли пароль?") }
-            if (mode == "login" || mode == "register") {
+            if (mailAvailable && mode == "login") TextButton(onClick = { mode = "reset-email"; info = null }) { Text("Забыли пароль?") }
+            if (mailAvailable && (mode == "login" || mode == "register")) {
                 HorizontalDivider(Modifier.padding(vertical = 12.dp), color = Line)
-                TextButton(onClick = { mode = if (mode == "login") "register" else "login"; info = null }) { Text(if (mode == "login") (if (demo) "Создать аккаунт" else "По коду из письма") else "По паролю") }
+                TextButton(onClick = { mode = if (mode == "login") "register" else "login"; info = null }) { Text(if (mode == "login") "По коду из письма" else "По паролю") }
             }
             if (mode == "verify" || mode == "reset-email" || mode == "reset-confirm") TextButton(onClick = { mode = if (mode == "verify") "register" else "login"; info = null }) { Text("Назад ко входу") }
-            Text("Вход для участников саммита. Код действует 10 минут.", Modifier.fillMaxWidth().padding(top = 14.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 10.sp, lineHeight = 15.sp)
+            Text(if (mailAvailable) "Вход для участников саммита. Код действует 10 минут."
+                else "Используйте пароль существующего аккаунта. Вход по коду и восстановление пароля временно недоступны.",
+                Modifier.fillMaxWidth().padding(top = 14.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 12.sp, lineHeight = 16.sp)
         }
         PullToRefreshDefaults.Indicator(
             state = pullState, isRefreshing = refreshing,
             modifier = Modifier.align(Alignment.TopCenter),
             containerColor = Color.White, color = Teal,
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PopularTags(selected: List<String>, enabled: Boolean, onToggle: (String) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val preview = popularTags.take(6)
+    val visible = if (expanded) popularTags else preview + (selected - preview.toSet())
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp), color = Color.White) {
+        Column(Modifier.padding(horizontal = 16.dp).padding(top = 16.dp, bottom = 4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Популярные теги", Modifier.weight(1f), color = Ink, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                if (selected.isNotEmpty()) {
+                    Text("Выбрано ${selected.size}", color = Teal, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Text(
+                "Выберите темы, чтобы найти участников с похожими интересами.",
+                Modifier.padding(top = 4.dp, bottom = 8.dp), color = Color(0xFF53636D),
+                fontSize = 13.sp, lineHeight = 18.sp,
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                visible.forEach { tag ->
+                    val checked = tag in selected
+                    FilterChip(
+                        selected = checked, onClick = { onToggle(tag) }, enabled = enabled,
+                        label = { Text(tag, fontSize = 13.sp) },
+                        leadingIcon = {
+                            Icon(if (checked) Icons.Default.Check else Icons.Default.Add, null, Modifier.size(16.dp))
+                        },
+                        shape = CircleShape, border = null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = Mint, labelColor = Ink, iconColor = Teal,
+                            selectedContainerColor = Teal, selectedLabelColor = Color.White,
+                            selectedLeadingIconColor = Color.White,
+                        ),
+                    )
+                }
+            }
+            if (expanded || visible.size < popularTags.size) {
+                TextButton(onClick = { expanded = !expanded }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                    Text(if (expanded) "Свернуть" else "Все ${popularTags.size} тега")
+                    Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
+                }
+            }
+        }
     }
 }
 
@@ -969,7 +1035,8 @@ fun AccountRoot() {
     var organization by remember(account.id) { mutableStateOf(account.organization) }
     var position by remember(account.id) { mutableStateOf(account.positionStatus) }
     var category by remember(account.id) { mutableStateOf(account.category.ifBlank { accountCategories.first() }) }
-    var interests by remember(account.id) { mutableStateOf(account.interests.joinToString(", ")) }
+    var interests by remember(account.id) { mutableStateOf(ProfileInterests.fromSaved(account.interests)) }
+    val tooManyInterests = interests.values.size > MAX_PROFILE_INTERESTS
     var about by remember(account.id) { mutableStateOf(account.about) }
     var phone by remember(account.id) { mutableStateOf(account.phone) }
     var avatarBytes by remember(account.id) { mutableStateOf(account.avatarBytes) }
@@ -988,6 +1055,25 @@ fun AccountRoot() {
     Column(Modifier.fillMaxSize().background(Canvas).safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) { if (account.profileComplete) IconButton(onClick = onCancel) { Icon(Icons.Default.ArrowBack, "Назад", tint = Ink) }; Column { Text(if (account.profileComplete) "Моя анкета" else "Расскажите о себе", color = Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold); Text(if (account.profileComplete) "Обновите данные профиля" else "Профиль нужен для каталога участников", color = Muted, fontSize = 12.sp) }; Spacer(Modifier.weight(1f)); TextButton(onClick = onLogout) { Text("Выйти") } }
         Surface(Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 14.dp), shape = RoundedCornerShape(12.dp), color = Mint) { Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.CheckCircle, null, tint = Teal, modifier = Modifier.size(18.dp)); Text("  Почта подтверждена: ${account.email}", color = Teal, fontSize = 11.sp) } }
+        PopularTags(interests.selectedTags, enabled = !busy) { tag -> interests = interests.toggle(tag) }
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = interests.text, onValueChange = { interests = interests.copy(text = it) },
+            modifier = Modifier.fillMaxWidth(), label = { Text("Интересы") },
+            placeholder = { Text("Другие профессиональные и личные интересы через запятую") },
+            shape = RoundedCornerShape(13.dp), minLines = 2, isError = tooManyInterests,
+        )
+        if (tooManyInterests) {
+            Text(
+                "Указано ${interests.values.size} из $MAX_PROFILE_INTERESTS. Уберите лишние теги или интересы.",
+                Modifier.padding(top = 4.dp), color = MaterialTheme.colorScheme.error, fontSize = 12.sp,
+            )
+        }
+        Spacer(Modifier.height(9.dp))
+        OutlinedTextField(about, { about = it }, Modifier.fillMaxWidth(), label = { Text("О себе") }, placeholder = { Text("Опишите опыт и цель участия") }, shape = RoundedCornerShape(13.dp), minLines = 3, maxLines = 5)
+        Spacer(Modifier.height(20.dp))
+        Text("Данные участника", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(12.dp))
         Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             UserAvatar(avatarBytes, fullName.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString(""), 76)
             Column(Modifier.padding(start = 14.dp).weight(1f)) {
@@ -1005,8 +1091,6 @@ fun AccountRoot() {
             OutlinedTextField(value = category, onValueChange = {}, modifier = Modifier.fillMaxWidth().menuAnchor(), label = { Text("Категория участника *") }, readOnly = true, singleLine = true, shape = RoundedCornerShape(13.dp), trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) })
             ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) { accountCategories.forEach { item -> DropdownMenuItem(text = { Text(item, fontSize = 12.sp) }, onClick = { category = item; expanded = false }) } }
         }
-        Spacer(Modifier.height(9.dp)); OutlinedTextField(interests, { interests = it }, Modifier.fillMaxWidth(), label = { Text("Интересы") }, placeholder = { Text("Через запятую: генотерапия, инвестиции…") }, shape = RoundedCornerShape(13.dp), minLines = 2)
-        Spacer(Modifier.height(9.dp)); OutlinedTextField(about, { about = it }, Modifier.fillMaxWidth(), label = { Text("О себе") }, placeholder = { Text("Опишите опыт и цель участия") }, shape = RoundedCornerShape(13.dp), minLines = 3, maxLines = 5)
         Text("* Обязательные поля. Видимость почты и телефона можно настроить в профиле.", Modifier.padding(top = 8.dp), color = Muted, fontSize = 10.sp, lineHeight = 15.sp)
         if (account.policyVersion > 0) {
             PasswordSettings(account)
@@ -1016,11 +1100,11 @@ fun AccountRoot() {
                 Checkbox(accepted, { accepted = it })
                 Text("Принимаю условия обработки данных")
             }
-            if (!account.profileSaved) TextButton(enabled = !busy, onClick = {
+            if (!account.profileSaved) TextButton(enabled = !busy && !tooManyInterests, onClick = {
                 busy = true
                 scope.launch {
                     try {
-                        AccountApi.saveProfile(account, fullName, organization, position, category, interests.split(','), about, phone, null, draft = true)
+                        AccountApi.saveProfile(account, fullName, organization, position, category, interests.values, about, phone, null, draft = true)
                         error = "Черновик сохранён без фотографии."
                     } catch (e: Exception) { error = e.message } finally { busy = false }
                 }
@@ -1030,8 +1114,8 @@ fun AccountRoot() {
         Button(onClick = {
             if (!accepted) error = "Подтвердите согласие на обработку данных."
             else if (fullName.trim().length < 2 || organization.isBlank() || position.isBlank()) { error = "Заполните ФИО, организацию и должность или статус." }
-            else { busy = true; error = null; scope.launch { try { val updated = AccountApi.saveProfile(account, fullName.trim(), organization.trim(), position.trim(), category, interests.split(',').map(String::trim).filter(String::isNotBlank), about.trim(), phone.trim(), avatarBytes); onSaved(updated) } catch (e: Exception) { error = e.message ?: "Не удалось сохранить анкету." } finally { busy = false } } }
-        }, Modifier.fillMaxWidth().padding(top = 15.dp).height(52.dp), enabled = !busy, shape = RoundedCornerShape(14.dp)) {
+            else { busy = true; error = null; scope.launch { try { val updated = AccountApi.saveProfile(account, fullName.trim(), organization.trim(), position.trim(), category, interests.values, about.trim(), phone.trim(), avatarBytes); onSaved(updated) } catch (e: Exception) { error = e.message ?: "Не удалось сохранить анкету." } finally { busy = false } } }
+        }, Modifier.fillMaxWidth().padding(top = 15.dp).height(52.dp), enabled = !busy && !tooManyInterests, shape = RoundedCornerShape(14.dp)) {
             if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp) else Text(if (account.profileComplete) "Сохранить изменения" else "Сохранить анкету", fontWeight = FontWeight.SemiBold)
         }
     }

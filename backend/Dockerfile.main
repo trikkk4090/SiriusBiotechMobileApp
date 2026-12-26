@@ -8,6 +8,16 @@ COPY pg/ pg/
 USER 10001
 ENTRYPOINT ["node","pg/migrate.mjs"]
 
+FROM postgres:17-bookworm AS maintenance
+WORKDIR /app
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=driver /app/node_modules ./node_modules
+COPY pg/ pg/
+COPY storage.mjs ./
+USER 10001
+ENTRYPOINT ["node","pg/backup.mjs"]
+CMD ["daily"]
+
 FROM python:3.13-slim-bookworm AS ai
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/lib/*-linux-gnu/libstdc++.so.6* /usr/local/lib/
@@ -24,19 +34,21 @@ COPY ai/model/tokenizer/ ai/model/tokenizer/
 COPY ai/model/encoder_config/ ai/model/encoder_config/
 COPY ai/SHA256SUMS ai/
 RUN --mount=type=bind,source=ai/model,target=/weights \
-    if [ -f /weights/best.safetensors ]; then \
-        cp /weights/best.safetensors ai/model/best.safetensors; \
-    else \
-        cat /weights/best.safetensors.part-* > ai/model/best.safetensors; \
-    fi && cd ai && grep '  model/' SHA256SUMS | tr -d '\r' | sha256sum -c -
+    cat /weights/best.safetensors.part-* > ai/model/best.safetensors && \
+    cd ai && grep '  model/' SHA256SUMS | tr -d '\r' | sha256sum -c -
 COPY ai/sirius/ ai/sirius/
 COPY ai/worker.py ai/config.json ai/LICENSE-APACHE-2.0.txt ai/NOTICE.txt ai/
 COPY --from=driver /app/node_modules ./node_modules
 COPY pg/ pg/
-COPY *.mjs mail.py check_media.py ./
-COPY demo/ demo/
-COPY main/ main/
+COPY gmail.mjs mail.mjs mail.py python.mjs check_media.py media.mjs program.mjs push.mjs recommendations.mjs storage.mjs venue-routing.mjs ./
+COPY main/start.mjs main/health.mjs main/
 ENV SIRIUS_PYTHON=/usr/local/bin/python SIRIUS_AI=true
 USER sirius
-EXPOSE 8080 8081
+EXPOSE 8080
 CMD ["node", "main/start.mjs"]
+
+# Local debug / synthetic installations additionally need the demo mailer.
+FROM ai AS local
+COPY *.mjs ./
+COPY demo/ demo/
+COPY main/ main/

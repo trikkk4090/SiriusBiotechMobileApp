@@ -1,0 +1,17 @@
+name: sirius-review-ai
+services:
+  api:
+    image: sirius-review-ai:postgres
+    environment:
+      SIRIUS_SYNTHETIC: "true"
+      SIRIUS_IMPORT_SQLITE: ""
+    volumes: !override
+      - main-data:/app/data
+    depends_on:
+      mailpit:
+        condition: service_healthy
+secrets:
+  pg_owner:
+    file: ./server-config/synthetic/postgres-owner
+  pg_password:
+    file: ./server-config/synthetic/postgres-password

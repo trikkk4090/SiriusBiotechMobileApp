@@ -1,7 +1,7 @@
 import {publishedSessions} from '../program.mjs';
 import { fail, iso as nowIso } from './http.mjs';
 import { rows } from './database.mjs';
-export { remoteContentAdminCode, publishedContent, listLocalContent };
+export { remoteContentAdminCode, publishedContent };
 async function listLocalContent(kind) {
   return (await rows('SELECT payload_json FROM local_content WHERE kind=$1 ORDER BY updated_at DESC',kind)).map(x=>JSON.parse(x.payload_json));
 }

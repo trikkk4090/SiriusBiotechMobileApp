@@ -1,4 +1,7 @@
-"""Direct SMTP delivery adapted from the Sirius backend's app/core/mail.py."""
+"""Shared MIME messages for Gmail API and local SMTP delivery."""
+from base64 import urlsafe_b64encode
+from email import policy
+from http.client import HTTPSConnection
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
@@ -45,13 +48,30 @@ def smtp_ssl(host, port, context):
         raise
 
 
-def send_mail(recipient, purpose, code=None):
+class GmailUnauthorized(Exception):
+    pass
+
+
+def send_gmail(message, bearer):
+    # One POST to a fixed origin. Never follow redirects or replay a submission.
+    raw = urlsafe_b64encode(message.as_bytes(policy=policy.SMTP)).decode("ascii")
+    connection = HTTPSConnection("gmail.googleapis.com", timeout=12)
+    try:
+        connection.request("POST", "/gmail/v1/users/me/messages/send",
+                           body=json.dumps({"raw": raw}),
+                           headers={"Authorization": "Bearer " + bearer,
+                                    "Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status == 401:
+            raise GmailUnauthorized()
+        if response.status != 200 or not json.loads(response.read(65536)).get("id"):
+            raise RuntimeError("Gmail rejected submission")
+    finally:
+        connection.close()
+
+
+def send_mail(recipient, purpose, code=None, bearer=None):
     env = os.environ
-    security = env.get("SMTP_SECURITY", "ssl").lower()
-    if security not in ("ssl", "starttls"):
-        raise ValueError("TLS is required")
-    host = env["SMTP_HOST"]
-    port = int(env.get("SMTP_PORT") or (465 if security == "ssl" else 587))
     message = EmailMessage()
     name, sender = parseaddr(env["SMTP_FROM"])
     message["From"] = Address(name or "Sirius.Biotech", addr_spec=sender)
@@ -73,6 +93,14 @@ def send_mail(recipient, purpose, code=None):
             "Если вы не запрашивали код, проигнорируйте это письмо."
         )
 
+    if bearer is not None:
+        return send_gmail(message, bearer)
+
+    security = env.get("SMTP_SECURITY", "ssl").lower()
+    if security not in ("ssl", "starttls"):
+        raise ValueError("TLS is required")
+    host = env["SMTP_HOST"]
+    port = int(env.get("SMTP_PORT") or (465 if security == "ssl" else 587))
     context = ssl.create_default_context()
     if security == "ssl":
         client = smtp_ssl(host, port, context)

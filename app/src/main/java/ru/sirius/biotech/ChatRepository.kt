@@ -64,6 +64,12 @@ internal data class ChatMessage(
 
 internal data class ChatPage(val messages: List<ChatMessage>, val hasMore: Boolean)
 internal data class ChatChanges(val messages: List<ChatMessage>, val hasMore: Boolean, val nextAfter: Long)
+internal data class ChatBadges(val newChats: Int = 0, val unreadByPeer: Map<String, Int> = emptyMap())
+
+// Seeing the list acknowledges the tab, not the messages inside each conversation.
+private const val NEW = 0
+private const val LISTED = 1
+private const val READ = 2
 
 internal class ChatRepository(context: Context, private val account: AccountSession) {
     private val appContext = context.applicationContext
@@ -74,6 +80,29 @@ internal class ChatRepository(context: Context, private val account: AccountSess
     }
     private val changes = MutableStateFlow(0)
     val revision = changes.asStateFlow()
+
+    suspend fun badges(listVisible: Boolean, openPeer: String?): ChatBadges = withContext(Dispatchers.IO) {
+        val db = cache.writableDatabase
+        if (openPeer != null) {
+            db.execSQL("""UPDATE messages SET read_state=$READ
+                WHERE account_id=? AND peer_id=? AND read_state<$READ AND deleted=0""",
+                arrayOf(account.id, openPeer))
+        } else if (listVisible) {
+            db.execSQL("""UPDATE messages SET read_state=$LISTED
+                WHERE account_id=? AND read_state=$NEW AND deleted=0""", arrayOf(account.id))
+        }
+        val counts = mutableMapOf<String, Int>()
+        var newChats = 0
+        db.rawQuery("""SELECT peer_id, COUNT(*), MIN(read_state) FROM messages
+            WHERE account_id=? AND deleted=0 AND read_state<$READ GROUP BY peer_id""", arrayOf(account.id)
+        ).use { rows ->
+            while (rows.moveToNext()) {
+                counts[rows.getString(0)] = rows.getInt(1)
+                if (rows.getInt(2) == NEW) newChats++
+            }
+        }
+        ChatBadges(newChats, counts)
+    }
 
     suspend fun inbox(): List<ChatMessage> = withContext(Dispatchers.IO) {
         cache.readableDatabase.rawQuery(
@@ -142,11 +171,16 @@ internal class ChatRepository(context: Context, private val account: AccountSess
             db.beginTransaction()
             try {
                 for (message in messages) {
-                    val current = db.rawQuery(
-                        "SELECT change_revision FROM messages WHERE account_id=? AND id=?",
+                    val readState = db.rawQuery(
+                        "SELECT change_revision, read_state FROM messages WHERE account_id=? AND id=?",
                         arrayOf(account.id, message.id.toString()),
-                    ).use { if (it.moveToFirst()) it.getLong(0) else -1L }
-                    if (current >= message.revision) continue
+                    ).use {
+                        when {
+                            !it.moveToFirst() -> if (message.senderId == account.id) READ else NEW
+                            it.getLong(0) >= message.revision -> null
+                            else -> it.getInt(1) // An edit must not resurrect a badge.
+                        }
+                    } ?: continue
                     if (message.deleted) thumbnails.remove(message.id)
                     db.replaceOrThrow("messages", null, ContentValues().apply {
                         put("account_id", account.id)
@@ -162,6 +196,7 @@ internal class ChatRepository(context: Context, private val account: AccountSess
                         put("edited_at", message.editedAt)
                         put("change_revision", message.revision)
                         put("deleted", message.deleted)
+                        put("read_state", readState)
                     })
                     changed = true
                 }
@@ -214,7 +249,7 @@ internal class ChatRepository(context: Context, private val account: AccountSess
 }
 
 private class ChatCache(context: Context) : SQLiteOpenHelper(
-    context, File(context.noBackupFilesDir, "chats.sqlite").absolutePath, null, 3,
+    context, File(context.noBackupFilesDir, "chats.sqlite").absolutePath, null, 4,
 ) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE messages(
@@ -222,9 +257,15 @@ private class ChatCache(context: Context) : SQLiteOpenHelper(
             peer_id TEXT NOT NULL, peer_name TEXT NOT NULL, peer_organization TEXT NOT NULL,
             peer_has_avatar INTEGER NOT NULL, body TEXT NOT NULL, sent_at TEXT NOT NULL, media_type TEXT,
             edited_at TEXT, change_revision INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(account_id, id))""")
+            read_state INTEGER NOT NULL DEFAULT $READ, PRIMARY KEY(account_id, id))""")
         db.execSQL("CREATE INDEX messages_by_peer ON messages(account_id, peer_id, id)")
+        createUnreadIndex(db)
         db.execSQL("CREATE TABLE sync_state(account_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL)")
+    }
+
+    private fun createUnreadIndex(db: SQLiteDatabase) {
+        db.execSQL("""CREATE INDEX messages_unread ON messages(account_id, peer_id, read_state)
+            WHERE deleted=0 AND read_state<$READ""")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -235,6 +276,11 @@ private class ChatCache(context: Context) : SQLiteOpenHelper(
             db.execSQL("ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
             // Existing devices were tracking message IDs. Replay once using the change sequence.
             db.execSQL("UPDATE sync_state SET last_id=0")
+        }
+        if (oldVersion < 4) {
+            // Previous releases kept no read receipts. Do not badge the entire cached history.
+            db.execSQL("ALTER TABLE messages ADD COLUMN read_state INTEGER NOT NULL DEFAULT $READ")
+            createUnreadIndex(db)
         }
     }
 

@@ -8,6 +8,7 @@ export function demoMailer(demo = true) {
   return {
     configured: true,
     async send(recipient, purpose, code) {
+      if (!/^[^@\s]+@example\.test$/i.test(recipient)) throw Error('Mailpit accepts synthetic addresses only');
       const task = purpose === 'verify' ? 'входа' : purpose === 'delete' ? 'удаления аккаунта' : 'сброса пароля';
       const response = await fetch(inbox + '/api/v1/send', {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
@@ -48,7 +49,7 @@ export function prepareStand(db, hashPassword) {
 function seed(db, hashPassword) {
   const now = new Date().toISOString();
   const date = new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
-  const profiles = JSON.parse(readFileSync(new URL('../fixtures/recommendation-profiles.json', import.meta.url)));
+  const profiles = JSON.parse(readFileSync(new URL('./profiles.json', import.meta.url)));
   const user = db.prepare(`INSERT INTO users(id,email,password_salt,password_hash,email_verified_at,created_at,updated_at)
     VALUES (?,?,?,?,?,?,?)`);
   const profile = db.prepare(`INSERT INTO profiles(user_id,full_name,organization,position_status,category,
@@ -71,27 +72,4 @@ function seed(db, hashPassword) {
     startTime: '10:00', endTime: '10:30', description: 'Приветствие организаторов и обзор программы.' });
   publish('sessions', { id: 'data', title: 'Машинное обучение в биотехнологиях', room: 'Зал 2',
     startTime: '14:00', endTime: '15:00', speakers: ['Лиза Лапина'], description: 'Открытая дискуссия с экспертами.' });
-}
-
-const assets = new Map([
-  ['/', ['index.html', 'text/html']],
-  ['/admin', ['index.html', 'text/html']],
-  ['/admin.css', ['admin.css', 'text/css']],
-  ['/admin.js', ['admin.js', 'text/javascript']],
-]);
-
-export function serveAdmin(req, res, path) {
-  if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(req.headers.host || '')) {
-    res.writeHead(403).end();
-    return true;
-  }
-  if (req.method !== 'GET' || !assets.has(path)) return false;
-  const [file, type] = assets.get(path);
-  const content = readFileSync(new URL(file, import.meta.url));
-  res.writeHead(200, {
-    'Content-Type': type + '; charset=utf-8', 'Cache-Control': 'no-store',
-    'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-    'X-Content-Type-Options': 'nosniff',
-  }).end(content);
-  return true;
 }

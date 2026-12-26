@@ -7,8 +7,13 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val debugApiBaseUrl = providers.gradleProperty("siriusDebugApiBaseUrl").orElse("http://10.0.2.2:8080/")
 val releaseApiBaseUrl = providers.gradleProperty("siriusReleaseApiBaseUrl")
+val debugApiBaseUrl = providers.gradleProperty("siriusDebugApiBaseUrl").orElse(releaseApiBaseUrl)
+val signingFile = providers.environmentVariable("SIRIUS_RELEASE_KEYSTORE").orNull
+val signingAlias = providers.environmentVariable("SIRIUS_RELEASE_ALIAS").orNull
+val signingStorePassword = providers.environmentVariable("SIRIUS_RELEASE_STORE_PASSWORD").orNull
+val signingKeyPassword = providers.environmentVariable("SIRIUS_RELEASE_KEY_PASSWORD").orNull
+val hasSigningKey = listOf(signingFile, signingAlias, signingStorePassword, signingKeyPassword).all { !it.isNullOrBlank() }
 
 val sbsNavigator = rootProject.file(providers.gradleProperty("sbsNavigatorDir").get())
 val sbsCore = sbsNavigator.resolve("src/main/java/com/gmcnav/navi/core")
@@ -51,36 +56,67 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    signingConfigs {
+        if (hasSigningKey) create("official") {
+            storeFile = rootProject.file(signingFile!!)
+            storePassword = signingStorePassword
+            keyAlias = signingAlias
+            keyPassword = signingKeyPassword
+        }
+    }
     buildTypes {
+        release {
+            if (hasSigningKey) signingConfig = signingConfigs.getByName("official")
+        }
+        create("vps") {
+            initWith(getByName("release"))
+            matchingFallbacks += "release"
+            applicationIdSuffix = ".vps"
+            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
         debug {
             isDebuggable = false
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
-
-            val url = URI.create(debugApiBaseUrl.get())
-            require(url.scheme in setOf("http", "https") && url.host != null && url.userInfo == null && url.query == null && url.fragment == null) {
-                "siriusDebugApiBaseUrl must be an HTTP(S) URL without credentials, query, or fragment"
-            }
-            buildConfigField("String", "API_BASE_URL", "\"${url.toASCIIString()}\"")
         }
-        create("expert") {
+        create("local") {
             initWith(getByName("debug"))
             matchingFallbacks += "debug"
-            applicationIdSuffix = ".expert"
+            applicationIdSuffix = ".local"
             signingConfig = signingConfigs.getByName("debug")
-            buildConfigField("String", "API_BASE_URL", "\"http://10.0.2.2:18080/\"")
+            buildConfigField("String", "API_BASE_URL", "\"http://10.0.2.2:8080/\"")
         }
     }
 }
 
-androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
-    val apiBaseUrl = releaseApiBaseUrl.orElse(providers.provider {
+val requireOfficialKey = tasks.register("requireOfficialKey") {
+    doLast {
+        check(hasSigningKey && !signingAlias.equals("androiddebugkey", ignoreCase = true) &&
+            !rootProject.file(signingFile!!).name.equals("debug.keystore", ignoreCase = true)) {
+            "Configure a separate SIRIUS_RELEASE_KEYSTORE, SIRIUS_RELEASE_ALIAS, SIRIUS_RELEASE_STORE_PASSWORD and SIRIUS_RELEASE_KEY_PASSWORD"
+        }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(requireOfficialKey) }
+
+androidComponents.onVariants { variant ->
+    if (variant.buildType !in setOf("release", "vps", "debug")) return@onVariants
+    val primary = variant.buildType == "debug"
+    if (primary) variant.outputs.forEach {
+        it.versionCode.set(3)
+        it.versionName.set("0.1.2")
+    }
+    val apiBaseUrl = (if (primary) debugApiBaseUrl else releaseApiBaseUrl).orElse(providers.provider {
         throw GradleException("Set -PsiriusReleaseApiBaseUrl to the deployed HTTPS API base URL.")
     })
     variant.buildConfigFields.put("API_BASE_URL", apiBaseUrl.map { value ->
         val url = URI.create(value)
-        require(url.scheme == "https" && url.host != null && url.userInfo == null && url.query == null && url.fragment == null) {
-            "siriusReleaseApiBaseUrl must be an HTTPS URL without credentials, query, or fragment"
+        require(url.scheme == "https" && url.host != null && url.port in -1..65535 && url.port != 0 &&
+            url.userInfo == null && url.query == null && url.fragment == null) {
+            "Expected an HTTPS API URL without credentials, query or fragment. For local HTTP use :app:assembleLocal."
         }
         BuildConfigField("String", "\"${url.toASCIIString()}\"", null)
     })
@@ -94,8 +130,14 @@ kotlin {
 
 
 
+// Lock the compile and runtime graphs for each APK variant.
+configurations.configureEach {
+    if (name.endsWith("CompileClasspath") || name.endsWith("RuntimeClasspath")) {
+        resolutionStrategy.activateDependencyLocking()
+    }
+}
+
 dependencies {
-    testImplementation(libs.junit)
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.activity:activity-compose:1.10.0")
     implementation("androidx.compose.ui:ui")

@@ -178,17 +178,21 @@ class ForumPushService : Service() {
 
     override fun onBind(intent: Intent?) = null
 
-    private fun notification(channel: String, title: String, detail: String, program: Boolean = false): Notification {
+    private fun notification(channel: String, title: String, detail: String, action: String = "notices"): Notification {
+        val target = noticeTarget(action)
         val intent = Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            .putExtra(PUSH_DESTINATION, if (channel == MESSAGES) "chats" else "notices")
-        val tap = PendingIntent.getActivity(this, channel.hashCode(), intent,
+            .putExtra(PUSH_DESTINATION, action)
+        val tap = PendingIntent.getActivity(this, action.hashCode(), intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_forum_notification)
             .setContentTitle(title).setContentText(detail).setContentIntent(tap)
             .apply {
-                if (program) {
+                if (target != null) {
+                    addAction(Notification.Action.Builder(null, target.button, tap).build())
+                }
+                if (target == NoticeTarget.Program) {
                     setStyle(Notification.BigTextStyle().setBigContentTitle(title).bigText(detail))
                 }
             }
@@ -240,7 +244,7 @@ class ForumPushService : Service() {
                     val channel = if (action == "message") MESSAGES else MEETINGS
                     currentCoroutineContext().ensureActive()
                     manager.notify("event-" + event.getLong("id"), 2,
-                        notification(channel, title, detail, reminder != null))
+                        notification(channel, title, detail, action))
                 }
                 if (cursor != next) SessionStore.savePushPosition(this, token, next)
                 cursor = next

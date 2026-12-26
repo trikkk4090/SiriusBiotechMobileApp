@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 
 // Production profile: Linux, filesystem mounted directly on a LUKS mapper.
 // Fail before opening SQLite if its containing device cannot be verified.
-function requireEncrypted(path) {
+export function requireEncrypted(path) {
   if (process.platform !== 'linux') throw Error('Production requires a verified Linux LUKS volume');
   const dev = statSync(path, { bigint: true }).dev;
   const major = (dev >> 8n) & 4095n;

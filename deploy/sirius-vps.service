@@ -1,0 +1,24 @@
+[Unit]
+Description=Sirius Biotech API, PostgreSQL, backups and HTTPS
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/sirius-vps
+UMask=0077
+Environment=COMPOSE_DISABLE_ENV_FILE=1
+EnvironmentFile=/etc/default/sirius-vps
+ExecStart=/bin/bash deploy/run.sh
+ExecReload=/bin/bash deploy/run.sh
+ExecStop=/usr/bin/docker compose -f compose.vps.yaml stop
+TimeoutStartSec=25min
+TimeoutStopSec=150s
+Restart=on-failure
+RestartSec=120s
+
+[Install]
+WantedBy=multi-user.target

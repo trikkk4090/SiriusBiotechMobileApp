@@ -18,6 +18,10 @@ CREATE TABLE IF NOT EXISTS email_challenges (
 CREATE TABLE IF NOT EXISTS pending_registrations (
   email TEXT PRIMARY KEY, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mail_pending (
+  email text NOT NULL, purpose text NOT NULL, attempt text NOT NULL,
+  reserved_at bigint NOT NULL, PRIMARY KEY(email,purpose)
+);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
   expires_at BIGINT NOT NULL, created_at TEXT NOT NULL

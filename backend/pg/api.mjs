@@ -9,16 +9,28 @@ import {account,authenticate,bundle,localInbox} from './auth.mjs';
 import {forum,change,availability,personal,list,expire,cancelFor} from './meetings.mjs';
 import {routes} from './routes.mjs';
 import {remoteContentAdminCode} from './content.mjs';
-import {startPanel} from './panel.mjs';
 import {createRecommendations} from '../recommendations.mjs';
 import {validateAvatar} from '../media.mjs';
 import {mailer} from '../mail.mjs';
 import {push} from './push.mjs';
 import {wakePush} from '../push.mjs';
+import {bindLedger} from './lifecycle.mjs';
+import {accessOpen} from './access.mjs';
+import {requireEncrypted} from '../storage.mjs';
 
 const env=process.env;
+if(env.NODE_ENV==='production') requireEncrypted('/app/data');
 const source=env.SIRIUS_IMPORT_SQLITE;
-await migrate({source:source&&existsSync(source)?source:undefined,requireExisting:env.SIRIUS_EXPECT_POSTGRES==='true'});
+if((await one("SELECT to_regclass('sirius_restore_pending') AS pending")).pending) throw Error('Offline restore incomplete');
+if(env.NODE_ENV==='production' || env.SIRIUS_RUNTIME_ONLY==='true' || env.PGUSER==='sirius_runtime') {
+  const role=await one(`SELECT current_user AS name, has_schema_privilege('public','CREATE') AS ddl,
+    has_table_privilege('migrations','UPDATE') AS owner, details FROM migrations WHERE name='initial'`);
+  if(role?.name!=='sirius_runtime' || role.ddl || role.owner || role.details.synthetic)
+    throw Error('Expected a migrated database and restricted runtime login');
+} else {
+  await migrate({source:source&&existsSync(source)?source:undefined,requireExisting:env.SIRIUS_EXPECT_POSTGRES==='true'});
+}
+await bindLedger();
 if(env.SIRIUS_PG_MARKER && !existsSync(env.SIRIUS_PG_MARKER))
   writeFileSync(env.SIRIUS_PG_MARKER,'PostgreSQL initialized\n',{flag:'wx',mode:0o600});
 await expire();
@@ -27,6 +39,7 @@ const timer=setInterval(()=>expire().catch(()=>console.error('Meeting clock erro
 setInterval(()=>query('DELETE FROM rate_events WHERE at<$1',[Date.now()-3600000])
   .then(()=>query('DELETE FROM sessions WHERE expires_at<$1',[Date.now()]))
   .then(()=>query('DELETE FROM email_challenges WHERE expires_at<$1',[Date.now()]))
+  .then(()=>query('DELETE FROM mail_pending WHERE reserved_at<$1',[Date.now()-60000]))
   .then(()=>query("DELETE FROM push_events WHERE created_at<=now()-interval '24 hours'"))
   .catch(()=>console.error('Cleanup error')),900000).unref();
 
@@ -42,15 +55,32 @@ function changed(table) {
     for(const finish of waiters) if(finish.user===a||finish.user===b)finish();
     return;
   }
-  if(!table || ['users','profiles','forum'].includes(table)) cache=null;
+  if(!table || ['users','profiles','forum'].includes(table)) {
+    scheduleCatalog();
+  }
   personalRevision.clear();
   revision=randomUUID();
   for(const finish of waiters) finish();
 }
 const rec=createRecommendations(null,()=>changed('model'),()=>profiles);
+let refreshTimer;
 const stop=listen(changed);
-async function catalog(){
-  if(!cache){
+// Eagerly rebuild after a commit, even when no one has the directory open.
+// Readers can wait for the snapshot but never start a model job.
+function scheduleCatalog(delay=40) {
+  if(refreshTimer)return;
+  cache=new Promise(resolve=>{
+    refreshTimer=setTimeout(()=>{
+      refreshTimer=null;
+      resolve(loadCatalog());
+    },delay);
+  });
+  cache.catch(()=>{
+    console.error('Directory refresh failed. Retrying.');
+    scheduleCatalog(1000);
+  });
+}
+function loadCatalog(){
     const request=rows(`SELECT user_id,category,interests_json,about,full_name,organization,position_status,updated_at,
       avatar_data IS NOT NULL AS has_avatar FROM active_profiles ORDER BY full_name,user_id`)
       .then(data=>{
@@ -67,11 +97,12 @@ async function catalog(){
           position=end+1;
         }
         return {buffer:Buffer.from(encoded.join(',')),offsets,length:data.length};
-      }).catch(e=>{if(cache===request)cache=null;throw e;});
+      });
     cache=request;
-  }
-  return cache;
+    return request;
 }
+function catalog(){return cache;}
+loadCatalog();
 await catalog();
 async function directory(req,res,url,id) {
   const since=url.searchParams.get('since');
@@ -147,9 +178,11 @@ async function handle(req,res){
   const method=req.method, post=method==='POST',get=method==='GET';
   const ok=data=>send(res,200,data);
   if(get&&path==='/health'){
-    await query('SELECT 1 FROM forum');
-    return ok({ok:true,service:'sirius-api',database:'postgresql',time:iso(),model:rec.status(),smtpConfigured:mailer.configured,
-      mail:localInbox?'mailpit':'smtp',content:remoteContentAdminCode?'panel':'local'});
+    const settings=await forum();
+    return ok({ok:true,service:'sirius-api',database:'postgresql',time:iso(),model:rec.status(),
+      accessOpen:accessOpen(settings),openRegistration:settings.openRegistration===true,
+      smtpConfigured:mailer.provider==='smtp'&&mailer.configured,mailConfigured:mailer.configured,
+      mail:localInbox?'mailpit':mailer.provider,content:remoteContentAdminCode?'panel':'local'});
   }
   if(!path.startsWith('/api/v1/'))fail(404,'NOT_FOUND','Маршрут не найден.');
   const login=/^\/api\/v1\/auth\/(login|register|verify-email|resend-code|reset\/request|reset\/confirm)$/.exec(path);
@@ -182,7 +215,7 @@ async function handle(req,res){
   const action=/^\/api\/v1\/meetings\/(\d+)\/(accept|decline|withdraw|cancel|counter)$/.exec(path);
   if(post&&(action||path==='/api/v1/meetings')){
     const body=await readJson(req,8192);
-    const result=await change(id,action?Number(action[1]):null,action?action[2]:'create',body,null,auth.token);
+    const result=await change(id,action?Number(action[1]):null,action?action[2]:'create',body,auth.token);
     return send(res,result.created?201:200,result);
   }
   if(path==='/api/v1/notices'&&get){
@@ -196,13 +229,12 @@ async function handle(req,res){
   }
   return routes(req,res,url,path,auth,async()=>{ await catalog(); return profiles; });
 }
-const panel=startPanel();
 const api=createServer((req,res)=>handle(req,res).catch(e=>sendError(res,e)));
 api.keepAliveTimeout=30000;
 api.listen(Number(env.PORT||8080),env.HOST||'127.0.0.1',()=>{
   console.log('PostgreSQL API ready');
-  process.send?.({port:api.address().port,admin:panel.address().port});
+  process.send?.({port:api.address().port});
 });
 process.once('SIGTERM',async()=>{
-  clearInterval(timer);api.close();panel.close();rec.close();await stop();await pool.end();process.exit();
+  clearInterval(timer);clearTimeout(refreshTimer);api.close();rec.close();await stop();await pool.end();process.exit();
 });

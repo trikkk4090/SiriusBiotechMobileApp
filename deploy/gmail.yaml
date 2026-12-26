@@ -1,0 +1,9 @@
+# Optional overlay. Enabled only after an explicit operator action on the VPS.
+services:
+  api:
+    environment:
+      SIRIUS_MAIL_DISABLED: "false"
+      SIRIUS_GMAIL_FILE: /run/secrets/gmail
+    secrets: [gmail]
+secrets:
+  gmail: {file: "${SIRIUS_DISK:-/srv/sirius}/private/gmail.json"}

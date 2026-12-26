@@ -1,0 +1,9 @@
+# Only the API receives the file. Docker's configured environment contains no password.
+services:
+  api:
+    command: ["node", "--env-file=/run/secrets/smtp", "main/start.mjs"]
+    environment:
+      SIRIUS_MAIL_DISABLED: "false"
+    secrets: [smtp]
+secrets:
+  smtp: {file: "${SIRIUS_DISK:-/srv/sirius}/private/smtp.env"}

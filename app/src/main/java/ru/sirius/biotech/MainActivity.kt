@@ -104,6 +104,7 @@ internal fun MainExperience(
     var chatWith by remember(account.id) { mutableStateOf<ChatPeer?>(null) }
     var meetingPerson by remember(account.id) { mutableStateOf<Pair<String, String>?>(null) }
     var meetingSection by rememberSaveable(account.id) { mutableStateOf(MeetingSection.Incoming) }
+    var focusMeeting by remember(account.id) { mutableStateOf<Long?>(null) }
     val peopleState = rememberSaveableStateHolder()
     var catalog by remember(account.token) { mutableStateOf<ParticipantCatalog?>(null) }
     // Keep the filtered rows in memory so the restored scroll offset applies to the right list.
@@ -123,7 +124,13 @@ internal fun MainExperience(
     var programError by remember(account.token) { mutableStateOf<String?>(null) }
     var programRefresh by remember(account.token) { mutableStateOf(RefreshState.Idle) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val expireSession by rememberUpdatedState(onSessionExpired)
+    val meetingInbox = remember(account.id, account.token) {
+        MeetingInbox(context.applicationContext, account.token, account.id) { expireSession() }
+    }
     val chats = remember(account.id, account.token) { ChatRepository(context, account) }
+    val chatRevision by chats.revision.collectAsState()
+    var chatBadges by remember(chats) { mutableStateOf(ChatBadges()) }
     var chatSyncError by remember(chats) { mutableStateOf<String?>(null) }
     var feedPosts by remember(account.token) { mutableStateOf<List<Post>?>(null) }
     var newsError by remember(account.token) { mutableStateOf<String?>(null) }
@@ -162,6 +169,18 @@ internal fun MainExperience(
         }
     }
 
+    fun openMeetingNotice(action: String, id: Long?) {
+        focusMeeting = id
+        meetingSection = meetingDestination(action, meetingInbox.meetings?.find { it.id == id })
+        selectTab(MainTab.Meetings)
+    }
+
+    fun openProgramNotice(id: String?) {
+        onlySaved = id != null
+        programDetail = id
+        selectTab(MainTab.Program)
+    }
+
     PushPermission(account.token)
     val activity = LocalActivity.current as? MainActivity
     val tap = activity?.pushTap
@@ -174,10 +193,14 @@ internal fun MainExperience(
         chatWith = null
         meetingPerson = null
         programDetail = null
-        if (destination == "chats") selectTab(MainTab.Chats)
-        else {
-            noticesKey++
-            notificationsOpen = true
+        when (noticeTarget(destination)) {
+            NoticeTarget.Chats -> selectTab(MainTab.Chats)
+            NoticeTarget.Meetings -> openMeetingNotice(destination, null)
+            NoticeTarget.Program -> openProgramNotice(null)
+            null -> if (destination == "chats") selectTab(MainTab.Chats) else {
+                noticesKey++
+                notificationsOpen = true
+            }
         }
     }
     LaunchedEffect(pager.settledPage) { focusManager.clearFocus() }
@@ -297,11 +320,23 @@ internal fun MainExperience(
         catalogRefresh = RefreshState.Manual
         catalogRequest++
     }
-    val chatsVisible = !profileOpen && (chatWith != null ||
-        (selectedPerson == null && !notificationsOpen && pager.settledPage == MainTab.Chats.ordinal))
-    val expireSession by rememberUpdatedState(onSessionExpired)
-    LaunchedEffect(chats, chatsVisible, lifecycle) {
-        if (!chatsVisible) return@LaunchedEffect
+    // A pager can compose adjacent pages before the user actually visits them.
+    val tabsVisible = !profileOpen && !notificationsOpen && selectedPerson == null && chatWith == null &&
+        meetingPerson == null && programDetail == null
+    val chatListVisible = tabsVisible && pager.settledPage == MainTab.Chats.ordinal
+    val meetingsVisible = tabsVisible && pager.settledPage == MainTab.Meetings.ordinal
+    val openPeer = chatWith?.id?.takeIf { !profileOpen && meetingPerson == null }
+    val chatsVisible = chatListVisible || openPeer != null
+    LaunchedEffect(chats, chatRevision, chatListVisible, openPeer, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            try {
+                chatBadges = chats.badges(chatListVisible, openPeer)
+            } catch (e: android.database.sqlite.SQLiteException) {
+                chatSyncError = "Не удалось обновить счётчики сообщений."
+            }
+        }
+    }
+    LaunchedEffect(chats, chatsVisible, lifecycle, pushRevision) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (isActive) {
                 try {
@@ -316,7 +351,18 @@ internal fun MainExperience(
                     }
                     chatSyncError = "Не удалось обновить сообщения. Повторим автоматически."
                 }
-                delay(5_000)
+                delay(if (chatsVisible) 5_000 else 20_000)
+            }
+        }
+    }
+    LaunchedEffect(meetingInbox, meetingsVisible, lifecycle, pushRevision) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (meetingsVisible) launch {
+                snapshotFlow { meetingInbox.meetings }.collect { meetingInbox.acknowledge() }
+            }
+            while (isActive) {
+                meetingInbox.refresh()
+                delay(if (meetingsVisible) 10_000 else 20_000)
             }
         }
     }
@@ -345,7 +391,14 @@ internal fun MainExperience(
     }
     Scaffold(containerColor = Canvas, bottomBar = {
         if (!profileOpen && selectedPerson == null && chatWith == null) {
-            MainNavigation(MainTab.entries[pager.targetPage], onSelect = ::selectTab)
+            val invitations = if (meetingsVisible) 0 else meetingInbox.newInvitations
+            MainNavigation(MainTab.entries[pager.targetPage],
+                unreadChats = if (chatListVisible) 0 else chatBadges.newChats, invitations = invitations,
+            ) { tab ->
+                if (tab == MainTab.Meetings && invitations > 0) meetingSection = MeetingSection.Incoming
+                focusMeeting = null
+                selectTab(tab)
+            }
         }
     }) { padding ->
         when {
@@ -373,11 +426,9 @@ internal fun MainExperience(
                     key(noticesKey) {
                         NotificationsScreen(account.token, onBack = { notificationsOpen = false },
                             onChat = { chatWith = it },
-                            onProgram = { id ->
-                                onlySaved = true
-                                programDetail = id
-                                selectTab(MainTab.Program)
-                            })
+                            onChats = { selectTab(MainTab.Chats) },
+                            onMeeting = ::openMeetingNotice,
+                            onProgram = ::openProgramNotice)
                     }
                 } else HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { page ->
                     when (MainTab.entries[page]) {
@@ -404,7 +455,9 @@ internal fun MainExperience(
                         }
                         MainTab.Meetings -> MeetingsScreen(
                             token = account.token,
-                            visible = pager.settledPage == MainTab.Meetings.ordinal,
+                            inbox = meetingInbox,
+                            focusId = focusMeeting,
+                            onFocused = { focusMeeting = null },
                             section = meetingSection,
                             onSection = { meetingSection = it },
                             onPeople = { selectTab(MainTab.People) },
@@ -429,6 +482,7 @@ internal fun MainExperience(
                         )
                         MainTab.Chats -> ChatsScreen(
                             repository = chats,
+                            unreadByPeer = chatBadges.unreadByPeer,
                             participants = catalog?.chatPeers.orEmpty(),
                             catalogLoading = catalog == null || catalogRefresh != RefreshState.Idle,
                             catalogError = catalogError,
@@ -474,10 +528,12 @@ internal fun MainExperience(
 @Composable private fun TopBar(initials: String, avatarBytes: ByteArray?, unread: Int, onProfile: () -> Unit, onNotifications: () -> Unit) {
     Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) { Text("СИРИУС", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Teal, letterSpacing = 2.sp); Text("БИОТЕХ", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = Ink, letterSpacing = 1.sp) }
-        IconButton(onClick = onNotifications) {
-            BadgedBox(badge = {
-                if (unread > 0) Badge(containerColor = Color(0xFFC62828), contentColor = Color.White) { Text(unread.toString()) }
-            }) { Icon(Icons.Default.NotificationsNone, if (unread > 0) "Уведомления, непрочитанных $unread" else "Уведомления", tint = Ink) }
+        Box(Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clickable(role = Role.Button, onClick = onNotifications), contentAlignment = Alignment.Center) {
+            Icon(Icons.Default.NotificationsNone, "Уведомления", tint = Ink)
+            if (unread > 0) {
+                Box(Modifier.align(Alignment.TopEnd)) { UnreadBadge(unread, "Непрочитанных уведомлений") }
+            }
         }
         UserAvatar(avatarBytes, initials, 38, Modifier.clickable(onClick = onProfile))
     }

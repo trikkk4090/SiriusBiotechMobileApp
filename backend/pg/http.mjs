@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { localInbox, testAddress } from './policy.mjs';
 import { VenueRouteError } from '../venue-routing.mjs';
 export { fail, send, sendError, readBody, readJson, normalizeEmail, validateEmail, digest, readProfile, nowIso as iso };
 export const check = (ok,message) => { if(!ok) fail(400,'INVALID',message); };
@@ -52,6 +53,7 @@ async function readJson(req, maxBytes = 64 * 1024) {
 }
 function normalizeEmail(value) { return String(value || '').trim().toLowerCase(); }
 function validateEmail(email) {
+  if (localInbox && !testAddress(email)) fail(400, 'TEST_EMAIL_ONLY', 'Для локального ящика нужен адрес @example.test.');
   if (email.length > 254 || /[,;<>":()\\\x00-\x1f]/.test(email) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'INVALID_EMAIL', 'Введите корректный адрес электронной почты.');
 }
 function readProfile(body) {

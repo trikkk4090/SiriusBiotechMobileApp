@@ -7,8 +7,7 @@ ENV SIRIUS_PYTHON=/usr/local/bin/python
 WORKDIR /app
 RUN mkdir data && chown node:node data
 COPY *.mjs check_media.py ./
-COPY fixtures/recommendation-profiles.json ./fixtures/
 COPY demo/ ./demo/
 USER node
-EXPOSE 8080 8081
+EXPOSE 8080
 CMD ["node", "server.mjs"]

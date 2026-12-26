@@ -1,0 +1,147 @@
+name: sirius-vps
+
+x-service: &service
+  restart: on-failure
+  pull_policy: never
+  logging:
+    driver: local
+    options: {max-size: 10m, max-file: "3"}
+
+x-app: &app
+  NODE_ENV: production
+  PGHOST: db
+  PGDATABASE: sirius
+  PGUSER: sirius
+  PG_PASSWORD_FILE: /run/secrets/pg_password
+  SIRIUS_DELETION_LOG: /ledger/deletions.jsonl
+
+services:
+  db:
+    <<: *service
+    image: sirius-vps-db:17
+    networks: [storage]
+    entrypoint: ["/bin/sh", "/guard-storage.sh"]
+    command: ["postgres"]
+    environment:
+      POSTGRES_DB: sirius
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_owner
+    secrets: [pg_owner, pg_password, pg_runtime]
+    volumes:
+      - type: bind
+        source: ${SIRIUS_DISK:-/srv/sirius}/postgres
+        target: /var/lib/postgresql/data
+        bind: {create_host_path: false}
+      - ./backend/pg/bootstrap.sql:/docker-entrypoint-initdb.d/bootstrap.sql:ro
+      - ./backend/pg/bootstrap-runtime.sql:/docker-entrypoint-initdb.d/runtime.sql:ro
+      - ./backend/pg/guard-storage.sh:/guard-storage.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sirius", "-d", "sirius"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    stop_grace_period: 90s
+
+  migrate:
+    profiles: [tasks]
+    image: sirius-vps-backup:1
+    pull_policy: never
+    networks: [storage]
+    entrypoint: ["node", "pg/prepare.mjs"]
+    environment: *app
+    secrets: [pg_password]
+    volumes:
+      - ${SIRIUS_DISK:-/srv/sirius}/ledger:/ledger:ro
+      - ${SIRIUS_DISK:-/srv/sirius}/state:/app/data:ro
+
+  api:
+    <<: *service
+    image: sirius-vps-api:1
+    init: true
+    read_only: true
+    tmpfs: ["/tmp", "/home/sirius/.cache:uid=10001,gid=10001"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      db: {condition: service_healthy}
+    # The API starts first. Leave .2 exclusively for the trusted reverse proxy.
+    networks:
+      edge: {ipv4_address: 172.31.238.3}
+      storage: {}
+    secrets: [pg_runtime]
+    environment:
+      <<: *app
+      PGUSER: sirius_runtime
+      SIRIUS_RUNTIME_ONLY: "true"
+      PG_PASSWORD_FILE: /run/secrets/pg_runtime
+      HOST: 0.0.0.0
+      PORT: "8080"
+      SIRIUS_AI: "true"
+      SIRIUS_MAIL_DISABLED: "true"
+      SIRIUS_TRUSTED_PROXIES: 172.31.238.2
+    volumes:
+      - ${SIRIUS_DISK:-/srv/sirius}/state:/app/data
+      - ${SIRIUS_DISK:-/srv/sirius}/ledger:/ledger
+      - ${SIRIUS_DISK:-/srv/sirius}/config:/config:ro
+    healthcheck:
+      test: ["CMD", "node", "main/health.mjs"]
+      interval: 10s
+      timeout: 6s
+      start_period: 300s
+      retries: 10
+
+  backup:
+    <<: *service
+    image: sirius-vps-backup:1
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [storage]
+    depends_on:
+      api: {condition: service_healthy}
+    secrets: [pg_password, backup_key]
+    environment:
+      <<: *app
+      SIRIUS_BACKUP_DIR: /backups
+      SIRIUS_BACKUP_KEY_FILE: /run/secrets/backup_key
+      SIRIUS_BACKUP_DAYS: "7"
+    volumes:
+      - ${SIRIUS_DISK:-/srv/sirius}/ledger:/ledger:ro
+      - ${SIRIUS_DISK:-/srv/sirius}/backups:/backups
+    healthcheck:
+      test: ["CMD", "node", "pg/backup.mjs", "check"]
+      interval: 60s
+      timeout: 15s
+      start_period: 180s
+      retries: 3
+
+  proxy:
+    <<: *service
+    image: sirius-vps-proxy:2
+    depends_on:
+      backup: {condition: service_healthy}
+    networks:
+      edge: {ipv4_address: 172.31.238.2}
+    environment:
+      SIRIUS_HOST: ${SIRIUS_HOST:-sirius.example.invalid}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${SIRIUS_DISK:-/srv/sirius}/tls:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 4s
+      retries: 3
+
+networks:
+  storage: {internal: true}
+  edge:
+    ipam:
+      config: [{subnet: 172.31.238.0/28}]
+
+secrets:
+  pg_owner: {file: "${SIRIUS_DISK:-/srv/sirius}/private/postgres-owner"}
+  pg_password: {file: "${SIRIUS_DISK:-/srv/sirius}/private/postgres-password"}
+  pg_runtime: {file: "${SIRIUS_DISK:-/srv/sirius}/private/postgres-runtime"}
+  backup_key: {file: "${SIRIUS_DISK:-/srv/sirius}/private/backup-key"}

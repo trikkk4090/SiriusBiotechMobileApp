@@ -6,7 +6,7 @@ import { createLimits } from './limits.mjs';
 import { createServer } from 'node:http';
 import { randomBytes, randomInt, randomUUID, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadVenueRouting, makeVenueRoute, VenueRouteError } from './venue-routing.mjs';
@@ -18,13 +18,12 @@ import { mailer as smtpMailer } from './mail.mjs';
 const root = dirname(fileURLToPath(import.meta.url));
 const demo = process.env.SIRIUS_DEMO === 'true' ? await import('./demo/stand.mjs') : null;
 if (demo && (process.env.NODE_ENV !== 'development' || !process.env.SIRIUS_DB_PATH ||
-    !process.env.SIRIUS_LOCAL_CONTENT_TOKEN || process.env.SIRIUS_CONTENT_ADMIN_CODE)) {
+    process.env.SIRIUS_CONTENT_ADMIN_CODE)) {
   throw new Error('Demo requires development mode, a separate database and local content only.');
 }
 const development = process.env.NODE_ENV === 'development';
 const localInbox = Boolean(demo) || (development && process.env.SIRIUS_LOCAL_INBOX === 'true');
-const webAdmin = Boolean(demo) || (development && process.env.SIRIUS_WEB_ADMIN === 'true');
-const localTools = localInbox || webAdmin ? await import('./demo/stand.mjs') : null;
+const localTools = localInbox ? await import('./demo/stand.mjs') : null;
 const mailer = localInbox ? localTools.demoMailer(Boolean(demo)) : smtpMailer;
 const dbPath = resolve(process.env.SIRIUS_DB_PATH || `${root}/data/sirius-dev.sqlite`);
 const storage = productionStorage(dbPath);
@@ -135,21 +134,6 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 if (process.env.NODE_ENV === 'production' && !process.env.CHALLENGE_PEPPER) throw new Error('CHALLENGE_PEPPER must be configured in production.');
 const remoteContentAdminCode = process.env.SIRIUS_CONTENT_ADMIN_CODE || '';
 const remoteContentBaseUrl = remoteContentAdminCode ? contentPanelBaseUrl() : null;
-const localOperators = new Map();
-function registerOperator(id, role, hash) {
-  if (!/^[a-zA-Z0-9._-]{1,80}$/.test(id) || !['editor', 'reader'].includes(role) ||
-      !/^[a-f0-9]{64}$/.test(hash) || localOperators.has(hash)) throw Error('Invalid operator configuration');
-  localOperators.set(hash, { id, role });
-}
-if (development && process.env.SIRIUS_CONTENT_OPERATORS_FILE) {
-  const accounts = JSON.parse(readFileSync(process.env.SIRIUS_CONTENT_OPERATORS_FILE, 'utf8'));
-  for (const [id, config] of Object.entries(accounts)) registerOperator(id, config.role, config.sha256);
-  if (!localOperators.size) throw Error('Empty operator list');
-} else if (development && process.env.SIRIUS_LOCAL_CONTENT_TOKEN) {
-  // Single-operator development or isolated demo. Derive the principal from the verified credential.
-  const hash = digest(process.env.SIRIUS_LOCAL_CONTENT_TOKEN);
-  registerOperator('dev-' + hash.slice(0, 24), 'editor', hash);
-}
 const remoteContentCacheTtlMs = Math.max(5_000, Number(process.env.SIRIUS_CONTENT_CACHE_TTL_MS) || 30_000);
 let remoteContentCookie = '';
 let remoteContentLogin;
@@ -215,13 +199,13 @@ recommendations = createRecommendations(db, catalogChanged);
 const versionQuery = db.prepare('PRAGMA data_version');
 let dataVersion = versionQuery.get().data_version;
 setInterval(() => {
-  if (!catalogWaiters.size) return;
   const version = versionQuery.get().data_version;
   if (version !== dataVersion) {
     dataVersion = version;
+    recommendations.refresh();
     catalogChanged();
   }
-}, 1000).unref();
+}, 200).unref();
 function send(res, status, payload) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(payload));
@@ -501,92 +485,6 @@ function listLocalContent(kind) {
     .all(kind).map(row => JSON.parse(row.payload_json));
 }
 
-async function handleLocalContent(req, res, kind, id) {
-  const token = /^Bearer (.+)$/i.exec(req.headers.authorization || '')?.[1];
-  const actor = token && localOperators.get(digest(token));
-  if (!actor) {
-    fail(401, 'ADMIN_AUTH_REQUIRED', 'Нужен локальный административный токен.');
-  }
-
-  const method = req.method;
-  if (method !== 'GET' && actor.role !== 'editor') fail(403, 'ADMIN_FORBIDDEN', 'Недостаточно прав.');
-  if (method === 'GET' && !id) return send(res, 200, listLocalContent(kind));
-  if (!(id ? ['GET', 'PUT', 'PATCH', 'DELETE'] : ['POST']).includes(method)) {
-    res.setHeader('Allow', id ? 'GET, PUT, PATCH, DELETE' : 'GET, POST');
-    fail(405, 'METHOD_NOT_ALLOWED', 'Метод недоступен для этого маршрута.');
-  }
-
-  let body;
-  if (['POST', 'PUT', 'PATCH'].includes(method)) {
-    body = await readJson(req);
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      fail(400, 'INVALID_CONTENT', 'Ожидается JSON-объект.');
-    }
-    if (Object.hasOwn(body, 'id')) {
-      const validId = typeof body.id === 'string' || Number.isSafeInteger(body.id);
-      if (!validId || !/^[A-Za-z0-9_-]{1,128}$/.test(String(body.id)) || (id && id !== String(body.id))) {
-        fail(400, 'INVALID_CONTENT_ID', 'Недопустимый идентификатор записи.');
-      }
-    }
-  }
-
-  const recordId = id ?? String(body.id ?? randomUUID());
-  const selectRecord = db.prepare('SELECT payload_json FROM local_content WHERE kind=? AND id=?');
-  if (method === 'GET') {
-    const existing = selectRecord.get(kind, recordId);
-    if (!existing) fail(404, 'CONTENT_NOT_FOUND', 'Запись не найдена.');
-    return send(res, 200, JSON.parse(existing.payload_json));
-  }
-
-  let record;
-  const now = nowIso();
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const existing = selectRecord.get(kind, recordId);
-    if (method === 'POST' && existing) fail(409, 'CONTENT_EXISTS', 'Запись с таким идентификатором уже существует.');
-    if (method !== 'POST' && !existing) fail(404, 'CONTENT_NOT_FOUND', 'Запись не найдена.');
-    if (method === 'DELETE') {
-      db.prepare('DELETE FROM local_content WHERE kind=? AND id=?').run(kind, recordId);
-    } else {
-      const previous = existing && JSON.parse(existing.payload_json);
-      record = { ...(method === 'PATCH' ? previous : {}), ...body, id: previous?.id ?? body.id ?? recordId };
-      if (typeof record.title !== 'string' || !record.title.trim()) {
-        fail(400, 'INVALID_CONTENT', 'Укажите заголовок записи.');
-      }
-      db.prepare(`INSERT INTO local_content(kind,id,payload_json,updated_at) VALUES(?,?,?,?)
-        ON CONFLICT(kind,id) DO UPDATE SET payload_json=excluded.payload_json,updated_at=excluded.updated_at`)
-        .run(kind, recordId, JSON.stringify(record), now);
-    }
-    db.prepare('INSERT INTO admin_audit_log(actor_id,action,object_type,object_id,created_at) VALUES(?,?,?,?,?)')
-      .run(actor.id, method, kind, recordId, now);
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
-  if (method === 'DELETE') return res.writeHead(204, { 'Cache-Control': 'no-store' }).end();
-  if (method === 'POST') res.setHeader('Location', `/admin/api/${kind}/${recordId}`);
-  return send(res, method === 'POST' ? 201 : 200, record);
-}
-
-function startLocalContentServer() {
-  const server = createServer(async (req, res) => {
-    try {
-      const path = new URL(req.url, 'http://127.0.0.1').pathname;
-      if (webAdmin && localTools.serveAdmin(req, res, path)) return;
-      const match = /^\/admin\/api\/(posts|sessions)(?:\/([A-Za-z0-9_-]{1,128}))?\/?$/.exec(path);
-      if (!match) fail(404, 'NOT_FOUND', 'Метод не найден.');
-      await handleLocalContent(req, res, match[1], match[2]);
-    } catch (error) {
-      sendError(res, error);
-    }
-  });
-  const adminHost = webAdmin && process.env.SIRIUS_LOCAL_CONTENT_HOST || '127.0.0.1';
-  server.listen(Number(process.env.SIRIUS_LOCAL_CONTENT_PORT || 8081), adminHost, () => {
-    console.log(`Local content admin API listening on http://127.0.0.1:${server.address().port}/admin/api/`);
-  });
-}
-
 async function readRemoteContent(kind, cookie) {
   let response;
   try {
@@ -635,7 +533,7 @@ function fetchRemoteContent(kind, force) {
   return remoteContentRequests.get(kind);
 }
 async function publishedContent(kind, force = false) {
-  if (!remoteContentAdminCode && localOperators.size) {
+  if (!remoteContentAdminCode && demo) {
     const local = listLocalContent(kind);
     return kind === 'posts'
       ? { posts: publishedPosts(local), syncedAt: nowIso() }
@@ -693,7 +591,7 @@ const server = createServer(async (req, res) => {
       ok: true, service: 'sirius-api', database: 'sqlite', time: nowIso(),
       model: recommendations.status(), smtpConfigured: smtpMailer.configured,
       ...(demo && { demo: true, mail: 'mailpit' }),
-      ...(!demo && { mail: localInbox ? 'mailpit' : 'smtp', content: remoteContentAdminCode ? 'panel' : localOperators.size ? 'local' : 'none' }),
+      ...(!demo && { mail: localInbox ? 'mailpit' : 'smtp', content: remoteContentAdminCode ? 'panel' : 'none' }),
     });
     if (req.method === 'GET' && path === '/api/v1/push') return await push(req,res,url);
     if (path === '/api/v1/notices' && req.method === 'GET') {
@@ -704,6 +602,11 @@ const server = createServer(async (req, res) => {
       if (!Number.isSafeInteger(through)) fail(400,'INVALID','Укажите уведомление.');
       db.prepare('UPDATE demo_push SET seen=1 WHERE user_id=? AND id<=?').run(getAuth(req).id,through);
       return send(res,200,{ok:true});
+    }
+    if (req.method === 'GET' && (path === '/api/v1/recommendations' || path === '/api/v1/participants')
+        && versionQuery.get().data_version !== dataVersion) {
+      await waitForCatalog(res);
+      if (res.destroyed) return;
     }
     if (req.method === 'GET' && path === '/api/v1/recommendations') {
       return send(res, 200, recommendations.forUser(getAuth(req).id));
@@ -1127,7 +1030,6 @@ server.listen(port, host, () => {
   const boundPort = server.address().port;
   console.log(`Sirius API listening on ${host}:${boundPort}; open http://localhost:${boundPort}/health in a browser; Android emulator API: http://10.0.2.2:${boundPort}/api/v1/; SQLite: ${dbPath}`);
 });
-if (localOperators.size) startLocalContentServer();
 if (storage) dailyBackups(db, storage);
 function shutdown() {
   server.close();

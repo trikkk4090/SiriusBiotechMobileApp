@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <application
         android:allowBackup="false"
+        android:usesCleartextTraffic="false"
         android:label="Sirius Biotech"
         android:largeHeap="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"

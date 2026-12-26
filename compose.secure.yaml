@@ -1,0 +1,84 @@
+# Linux host, prepared encrypted mounts and a separate backup key.
+name: sirius-review-secure
+services:
+  db:
+    secrets: [pg_runtime]
+    entrypoint: ["/bin/sh", "/guard-storage.sh"]
+    command: ["postgres"]
+    volumes:
+      - ${SIRIUS_DB_DIR:?set SIRIUS_DB_DIR}:/var/lib/postgresql/data
+      - ./backend/pg/guard-storage.sh:/guard-storage.sh:ro
+      - ./backend/pg/bootstrap-runtime.sql:/docker-entrypoint-initdb.d/runtime.sql:ro
+  migrate:
+    image: sirius-review-maintenance:17
+    pull_policy: never
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.main
+      target: maintenance
+    entrypoint: ["node","pg/prepare.mjs"]
+    depends_on:
+      db:
+        condition: service_healthy
+    secrets: [pg_password]
+    environment:
+      NODE_ENV: production
+      PGHOST: db
+      PGDATABASE: sirius
+      PGUSER: sirius
+      PG_PASSWORD_FILE: /run/secrets/pg_password
+      SIRIUS_DELETION_LOG: /ledger/deletions.jsonl
+    volumes:
+      - ${SIRIUS_LEDGER_DIR:?set SIRIUS_LEDGER_DIR}:/ledger:ro
+      - ${SIRIUS_STATE_DIR:?set SIRIUS_STATE_DIR}:/app/data:ro
+  api:
+    image: sirius-review-secure-api:postgres
+    build:
+      target: ai
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    secrets: !override [pg_runtime]
+    environment:
+      PGUSER: sirius_runtime
+      SIRIUS_RUNTIME_ONLY: "true"
+      PG_PASSWORD_FILE: /run/secrets/pg_runtime
+      NODE_ENV: production
+      SIRIUS_DELETION_LOG: /ledger/deletions.jsonl
+      SIRIUS_IMPORT_SQLITE: ""
+    volumes:
+      - ${SIRIUS_LEDGER_DIR:?set SIRIUS_LEDGER_DIR}:/ledger
+      - ${SIRIUS_STATE_DIR:?set SIRIUS_STATE_DIR}:/app/data
+  backup:
+    image: sirius-review-maintenance:17
+    pull_policy: never
+    restart: unless-stopped
+    init: true
+    depends_on:
+      api:
+        condition: service_healthy
+    secrets: [pg_password, backup_key]
+    environment:
+      NODE_ENV: production
+      PGHOST: db
+      PGDATABASE: sirius
+      PGUSER: sirius
+      PG_PASSWORD_FILE: /run/secrets/pg_password
+      SIRIUS_BACKUP_DIR: /backups
+      SIRIUS_BACKUP_KEY_FILE: /run/secrets/backup_key
+      SIRIUS_DELETION_LOG: /ledger/deletions.jsonl
+      SIRIUS_BACKUP_DAYS: ${SIRIUS_BACKUP_DAYS:-7}
+    volumes:
+      - ${SIRIUS_LEDGER_DIR:?set SIRIUS_LEDGER_DIR}:/ledger:ro
+      - ${SIRIUS_BACKUP_DIR:?set SIRIUS_BACKUP_DIR}:/backups
+    healthcheck:
+      test: ["CMD", "node", "pg/backup.mjs", "check"]
+      interval: 1m
+      start_period: 2m
+      timeout: 15s
+      retries: 3
+secrets:
+  pg_runtime:
+    environment: SIRIUS_PG_RUNTIME_SECRET
+  backup_key:
+    file: ${SIRIUS_BACKUP_KEY_FILE:?set SIRIUS_BACKUP_KEY_FILE}

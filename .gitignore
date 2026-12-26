@@ -61,3 +61,22 @@ node_modules/
 # Server-local PostgreSQL credentials and deployment settings
 /server-config/*
 !/server-config/server.env.example
+*.env
+*.gcm
+*.dump
+*.backup
+*.sql.gz
+*.luks
+*.kdbx
+client_secret*.json
+gmail.json
+*.tar.gz
+*.tgz
+*.7z
+*.bak
+*.der
+*.crt
+*.p8
+*.passwd
+*.orig
+*.hprof

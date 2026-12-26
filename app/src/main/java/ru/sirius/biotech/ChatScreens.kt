@@ -46,6 +46,7 @@ import java.util.UUID
 @Composable
 internal fun ChatsScreen(
     repository: ChatRepository,
+    unreadByPeer: Map<String, Int>,
     participants: List<ChatPeer>,
     catalogLoading: Boolean,
     catalogError: String?,
@@ -88,7 +89,7 @@ internal fun ChatsScreen(
         }
         LazyColumn(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             items(entries, key = { it.peer.id }) { message ->
-                ChatRow(message) { onOpen(message.peer) }
+                ChatRow(message, unreadByPeer[message.peer.id] ?: 0) { onOpen(message.peer) }
             }
         }
     }
@@ -149,7 +150,7 @@ private fun PeerAvatar(peer: ChatPeer, size: Int) {
 }
 
 @Composable
-private fun ChatRow(message: ChatMessage, onClick: () -> Unit) {
+private fun ChatRow(message: ChatMessage, unread: Int, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clickable(onClick = onClick).background(Color.White).padding(horizontal = 18.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -158,9 +159,14 @@ private fun ChatRow(message: ChatMessage, onClick: () -> Unit) {
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Text(message.peer.name, color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
             val preview = message.mediaType?.let { ChatMediaKind.fromMimeType(it)?.label ?: "Вложение" } ?: message.text
-            Text(preview, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(preview, color = if (unread > 0) Ink else Muted, fontSize = 12.sp,
+                fontWeight = if (unread > 0) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Text(chatTimestamp(message.sentAt), color = Muted, fontSize = 10.sp)
+        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(chatTimestamp(message.sentAt), color = if (unread > 0) Teal else Muted, fontSize = 10.sp)
+            UnreadBadge(unread, "Непрочитанных сообщений")
+        }
     }
 }
 

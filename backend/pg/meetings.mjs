@@ -1,5 +1,6 @@
 import { one, rows, query, transaction, lock } from './database.mjs';
 import { fail, check, iso } from './http.mjs';
+import { requireOpen } from './access.mjs';
 
 const halfHour = 1800000;
 const active = "status IN ('pending','confirmed')";
@@ -109,25 +110,23 @@ async function checkLimits(settings,a,b) {
     fail(409,'INCOMING_LIMIT','У адресата достигнут лимит входящих заявок.');
 }
 
-export async function change(id,mid,action,body,admin=null,session=null) {
+export async function change(id,mid,action,body,session) {
   try {
     return await transaction(async()=>{
       const context=await one(`SELECT settings,EXISTS(SELECT 1 FROM sessions WHERE token_hash=$1 AND user_id=$2 AND expires_at>$3) valid
         FROM forum WHERE id=1 FOR SHARE`,session,id,Date.now());
-      if(!admin&&!context.valid)fail(401,'SESSION_EXPIRED','Сеанс завершён.');
+      if(!context.valid)fail(401,'SESSION_EXPIRED','Сеанс завершён.');
       const settings=context.settings;
-      if(!admin&&settings.closeAt&&Date.parse(settings.closeAt)<=Date.now())fail(403,'CLOSED','Доступ к форуму закрыт.');
+      requireOpen(settings);
       const create=action==='create', counter=action==='counter';
-      const key=body.clientId, actor=admin?'admin:'+admin:id;
+      const key=body.clientId, actor=id;
       const payload={mid,action,body};
-      if(!admin) {
-        check(typeof key==='string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(key),'Неверный идентификатор запроса.');
-        await lock('request:'+id+key);
-        const retry=await one('SELECT meeting_id,payload=$3::jsonb AS same FROM meeting_requests WHERE user_id=$1 AND client_id=$2',id,key,payload);
-        if(retry) {
-          if(!retry.same) fail(409,'REUSED','Этот запрос уже обработан.');
-          return {meeting:(await list(id,retry.meeting_id))[0]};
-        }
+      check(typeof key==='string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(key),'Неверный идентификатор запроса.');
+      await lock('request:'+id+key);
+      const retry=await one('SELECT meeting_id,payload=$3::jsonb AS same FROM meeting_requests WHERE user_id=$1 AND client_id=$2',id,key,payload);
+      if(retry) {
+        if(!retry.same) fail(409,'REUSED','Этот запрос уже обработан.');
+        return {meeting:(await list(id,retry.meeting_id))[0]};
       }
       let target=mid, created=false;
       if(create) {
@@ -152,14 +151,14 @@ export async function change(id,mid,action,body,admin=null,session=null) {
       } else {
         if(!Number.isSafeInteger(mid)) fail(404,'NOT_FOUND','Встреча не найдена.');
         const meta=await one('SELECT * FROM meetings WHERE id=$1',mid);
-        if(!meta || (!admin && ![meta.requester_id,meta.recipient_id].includes(id))) fail(404,'NOT_FOUND','Встреча не найдена.');
+        if(!meta || ![meta.requester_id,meta.recipient_id].includes(id)) fail(404,'NOT_FOUND','Встреча не найдена.');
         if(counter || action==='accept') await pair(meta.requester_id,meta.recipient_id,true);
         const m=await one('SELECT * FROM meetings WHERE id=$1 FOR UPDATE',mid);
         if(m.version!==body.version || m.starts_at<=iso() || !['pending','confirmed'].includes(m.status))
           fail(409,'STALE','Предложение изменилось или время уже наступило. Обновите встречи.');
         const outgoing=m.proposer===id;
         const allowed=m.status==='pending'?(outgoing?['withdraw']:['accept','decline','counter']):['cancel'];
-        if(!(admin?action==='cancel':allowed.includes(action))) fail(403,'FORBIDDEN','Недоступное действие.');
+        if(!allowed.includes(action)) fail(403,'FORBIDDEN','Недоступное действие.');
         const reason=String(body.reason||'').trim();
         if(action==='cancel') check(reason.length>0 && reason.length<=500,'Укажите причину отмены до 500 символов.');
         if(counter) {
@@ -175,7 +174,6 @@ export async function change(id,mid,action,body,admin=null,session=null) {
         await query(`UPDATE meetings SET status=$2,actor=$3,reason=$4,version=version+1,changed_at=now(),
           starts_at=$5,table_id=$6,proposer=$7 WHERE id=$1`,[mid,status,actor,action==='cancel'?reason:'',
           counter?body.startsAt:m.starts_at,counter?body.tableId:m.table_id,counter?id:m.proposer]);
-        if(admin) return {ok:true};
       }
       await query('INSERT INTO meeting_requests VALUES ($1,$2,$3,$4)',[id,key,target,payload]);
       return {created,meeting:(await list(id,target))[0]};

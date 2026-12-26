@@ -1,9 +1,12 @@
 package ru.sirius.biotech
 
+import android.content.Context
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -193,7 +196,7 @@ internal fun MeetingDialog(
                             modifier = Modifier.fillMaxWidth(),
                             maxLines = 2,
                         )
-                        if (counter == null && BuildConfig.BUILD_TYPE != "expert") OutlinedTextField(
+                        if (counter == null) OutlinedTextField(
                             note, { if (it.length <= 1000) { note = it; editSelection() } },
                             label = { Text("Сообщение (необязательно)") }, enabled = !sending,
                             modifier = Modifier.fillMaxWidth(), maxLines = 4,
@@ -240,31 +243,40 @@ internal fun MeetingDialog(
     )
 }
 
-@Composable
-internal fun MeetingsScreen(
-    token: String,
-    visible: Boolean,
-    section: MeetingSection,
-    onSection: (MeetingSection) -> Unit,
-    onPeople: () -> Unit,
-    onSessionExpired: () -> Unit,
+internal class MeetingInbox(
+    private val context: Context,
+    private val token: String,
+    private val accountId: String,
+    private val expireSession: () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val expireSession by rememberUpdatedState(onSessionExpired)
-    val lock = remember(token) { Mutex() }
-    var meetings by remember(token) { mutableStateOf<List<Meeting>?>(null) }
-    var refreshing by remember(token) { mutableStateOf(false) }
-    var refreshError by remember(token) { mutableStateOf<String?>(null) }
-    var busyMeeting by remember(token) { mutableStateOf<Long?>(null) }
-    var confirmation by remember(token) { mutableStateOf<Pair<Meeting, MeetingAction>?>(null) }
-    var actionError by remember(token) { mutableStateOf<String?>(null) }
+    private val lock = Mutex()
+    private val prefs = context.getSharedPreferences(SEEN, Context.MODE_PRIVATE)
+    private var seen by mutableStateOf(prefs.getStringSet(accountId, emptySet()).orEmpty())
+    var meetings by mutableStateOf<List<Meeting>?>(null)
+        private set
+    var refreshing by mutableStateOf(false)
+        private set
+    var refreshError by mutableStateOf<String?>(null)
+        private set
+
+    val newInvitations: Int get() = incomingProposals(meetings.orEmpty(), Instant.now()).count { it !in seen }
+
+    fun acknowledge() {
+        val proposals = incomingProposals(meetings ?: return, Instant.now())
+        if (proposals == seen) return
+        seen = proposals
+        prefs.edit().putStringSet(accountId, proposals).apply()
+    }
+
+    suspend fun change(meeting: Meeting, action: MeetingAction, reason: String) = lock.withLock {
+        val updated = AccountApi.changeMeeting(token, meeting, action, reason)
+        meetings = meetings?.map { if (it.id == updated.id) updated else it }
+    }
 
     suspend fun refresh() = lock.withLock {
         refreshing = true
         try {
-            meetings = AccountApi.meetings(token, context)
+            meetings = AccountApi.meetings(token, context, meetings)
             refreshError = null
         } catch (error: CancellationException) {
             throw error
@@ -285,6 +297,33 @@ internal fun MeetingsScreen(
         }
     }
 
+    companion object {
+        private const val SEEN = "seen_meeting_proposals"
+        fun forget(context: Context, accountId: String) {
+            context.getSharedPreferences(SEEN, Context.MODE_PRIVATE).edit().remove(accountId).apply()
+        }
+    }
+}
+
+@Composable
+internal fun MeetingsScreen(
+    token: String,
+    inbox: MeetingInbox,
+    section: MeetingSection,
+    onSection: (MeetingSection) -> Unit,
+    focusId: Long?,
+    onFocused: () -> Unit,
+    onPeople: () -> Unit,
+    onSessionExpired: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val expireSession by rememberUpdatedState(onSessionExpired)
+    val meetings = inbox.meetings
+    val refreshing = inbox.refreshing
+    val refreshError = inbox.refreshError
+    var busyMeeting by remember(token) { mutableStateOf<Long?>(null) }
+    var confirmation by remember(token) { mutableStateOf<Pair<Meeting, MeetingAction>?>(null) }
+    var actionError by remember(token) { mutableStateOf<String?>(null) }
     var counter by remember { mutableStateOf<Meeting?>(null) }
     var reason by remember { mutableStateOf("") }
     var personal by remember { mutableStateOf(false) }
@@ -295,10 +334,7 @@ internal fun MeetingsScreen(
         scope.launch {
             var reload = false
             try {
-                lock.withLock {
-                    val updated = AccountApi.changeMeeting(token, meeting, action, reason)
-                    meetings = meetings?.map { if (it.id == updated.id) updated else it }
-                }
+                inbox.change(meeting, action, reason)
                 confirmation = null
                 if (action == MeetingAction.Accept) onSection(MeetingSection.Confirmed)
                 reload = true
@@ -313,17 +349,7 @@ internal fun MeetingsScreen(
             } finally {
                 busyMeeting = null
             }
-            if (reload) refresh()
-        }
-    }
-
-    LaunchedEffect(token, visible, lifecycle) {
-        if (!visible) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (isActive) {
-                refresh()
-                delay(10_000)
-            }
+            if (reload) inbox.refresh()
         }
     }
 
@@ -331,15 +357,27 @@ internal fun MeetingsScreen(
         val filtered = meetings.orEmpty().filter { it.section == section }
         if (section == MeetingSection.History) filtered.asReversed() else filtered
     }
+    val listState = rememberLazyListState()
+    LaunchedEffect(focusId, meetings, section) {
+        if (focusId == null || meetings == null) return@LaunchedEffect
+        val target = meetings.firstOrNull { it.id == focusId }
+        if (target != null && target.section != section) {
+            onSection(target.section)
+        } else {
+            val index = rows.indexOfFirst { it.id == focusId }
+            if (index >= 0) listState.scrollToItem(index)
+            onFocused()
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         ScreenTitle("Встречи", "Ваши деловые знакомства", trailing = {
-            IconButton(onClick = { scope.launch { refresh() } }, enabled = !refreshing) {
+            IconButton(onClick = { scope.launch { inbox.refresh() } }, enabled = !refreshing) {
                 Icon(Icons.Default.Refresh, "Обновить встречи", tint = Teal)
             }
         })
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { VenueMapButton(token) }
-            if (BuildConfig.BUILD_TYPE != "expert") TextButton(onClick = { personal = true }) { Text("Моё время") }
+            TextButton(onClick = { personal = true }) { Text("Моё время") }
         }
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
@@ -358,6 +396,7 @@ internal fun MeetingsScreen(
         if (meetings != null) {
             LazyColumn(
                 Modifier.weight(1f),
+                state = listState,
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -384,7 +423,7 @@ internal fun MeetingsScreen(
     if (personal) AvailabilityDialog(token) { personal = false }
     counter?.let { m ->
         MeetingDialog(token, m.peerId, m.peerName, m, onDismiss = { counter = null },
-            onOpenMeetings = { counter = null; onSection(it); scope.launch { refresh() } }, onSessionExpired = onSessionExpired)
+            onOpenMeetings = { counter = null; onSection(it); scope.launch { inbox.refresh() } }, onSessionExpired = onSessionExpired)
     }
     confirmation?.let { (meeting, action) ->
         val cancel = action == MeetingAction.Cancel
@@ -444,7 +483,7 @@ private fun MeetingCard(
             if (meeting.startsAt.isAfter(Instant.now())) {
                 when {
                     meeting.status == MeetingStatus.Pending && !meeting.outgoing -> {
-                        if (BuildConfig.BUILD_TYPE != "expert") TextButton(enabled = enabled, onClick = onCounter) { Text("Предложить другое время") }
+                        TextButton(enabled = enabled, onClick = onCounter) { Text("Предложить другое время") }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = onAccept, enabled = enabled, modifier = Modifier.weight(1f)) { Text("Принять") }
                             OutlinedButton(onClick = { onConfirmAction(MeetingAction.Decline) }, enabled = enabled, modifier = Modifier.weight(1f)) {
@@ -507,12 +546,15 @@ private fun AvailabilityDialog(token: String, close: () -> Unit) {
     }, confirmButton = { TextButton(onClick = close) { Text("Готово") } })
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun NotificationsScreen(
     token: String,
     onBack: () -> Unit,
     onChat: (ChatPeer) -> Unit,
-    onProgram: (String) -> Unit,
+    onChats: () -> Unit,
+    onMeeting: (String, Long?) -> Unit,
+    onProgram: (String?) -> Unit,
 ) {
     androidx.activity.compose.BackHandler(onBack = onBack)
     var rows by remember(token) { mutableStateOf<List<org.json.JSONObject>?>(null) }
@@ -551,10 +593,23 @@ internal fun NotificationsScreen(
             else if (rows.isNullOrEmpty()) item { Text("Пока нет уведомлений", color = Muted) }
             items(rows.orEmpty(), key = { it.getLong("id") }) { n ->
                 val action = n.getString("action")
-                val sessionId = n.optString("sessionId").takeUnless { n.isNull("sessionId") }
+                val sessionId = n.optString("sessionId").takeUnless { it.isBlank() || n.isNull("sessionId") }
+                val meetingId = n.optLong("meetingId").takeIf { it > 0 }
                 val peer = n.optString("peer").takeUnless { n.isNull("peer") }.orEmpty()
                 val topic = n.optString("topic").takeUnless { n.isNull("topic") }.orEmpty()
-                Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                val target = noticeTarget(action, sessionId != null, meetingId != null)
+                val open: () -> Unit = {
+                    when (target) {
+                        NoticeTarget.Chats -> onChats()
+                        NoticeTarget.Meetings -> onMeeting(action, meetingId)
+                        NoticeTarget.Program -> onProgram(sessionId)
+                        null -> Unit
+                    }
+                }
+                Card(
+                    Modifier.fillMaxWidth().then(if (target != null) Modifier.clickable(onClick = open) else Modifier),
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                ) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         val reminder = programReminder(action)
                         Text(pushTitle(action, topic) ?: "Обновление", color = Teal, fontWeight = FontWeight.Bold,
@@ -569,12 +624,21 @@ internal fun NotificationsScreen(
                             Text("${slot.dayLabel} · ${slot.timeLabel} МСК" + (table?.let { " · Стол $it" } ?: ""))
                         }
                         if (!n.isNull("reason") && n.optString("reason").isNotBlank()) Text(n.getString("reason"))
-                        if (action == "message" && meetingParticipantId.matches(n.optString("peerId"))) {
-                            TextButton(onClick = { onChat(ChatPeer(n.getString("peerId"), peer,
-                                n.optString("organization"), n.optBoolean("hasAvatar"))) }) { Text("Открыть чат") }
-                        } else if (!sessionId.isNullOrBlank()) {
-                            TextButton(onClick = { onProgram(sessionId) }) { Text("К мероприятию") }
-                        } else if (action == "confirmed" || action == "reminder") VenueMapButton(token)
+                        if (target != null) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(onClick = open) {
+                                    Text(if (target == NoticeTarget.Program && sessionId != null) "К мероприятию"
+                                        else target.button, color = Teal)
+                                }
+                                if (target == NoticeTarget.Chats && meetingParticipantId.matches(n.optString("peerId"))) {
+                                    TextButton(onClick = { onChat(ChatPeer(n.getString("peerId"), peer,
+                                        n.optString("organization"), n.optBoolean("hasAvatar"))) }) {
+                                        Text("Открыть чат", color = Teal)
+                                    }
+                                }
+                                if (action == "confirmed" || action == "reminder") VenueMapButton(token)
+                            }
+                        }
                     }
                 }
             }

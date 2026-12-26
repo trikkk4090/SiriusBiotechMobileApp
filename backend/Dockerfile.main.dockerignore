@@ -7,9 +7,6 @@
 !main/*.mjs
 !demo/
 !demo/*.mjs
-!demo/*.html
-!demo/*.css
-!demo/*.js
 !ai/
 !ai/requirements.txt
 !ai/worker.py
@@ -21,7 +18,6 @@
 !ai/sirius/*.py
 !ai/sirius/clusters.json
 !ai/model/
-!ai/model/best.safetensors
 !ai/model/best.safetensors.part-*
 !ai/model/tokenizer/
 !ai/model/tokenizer/*.json
@@ -37,10 +33,9 @@
 !package.json
 !pnpm-lock.yaml
 
-!pg/*.py
-!pg/*.html
-!pg/*.js
+!pg/guard-storage.sh
 pg/*.test.mjs
 
 sqlite-demo.mjs
 pg/load.mjs
+ai/model/best.safetensors
